@@ -1,7 +1,9 @@
 add_library(h3_backend STATIC
-    weight_stream.cpp memory_budget.cpp shape_memory.cpp models.cpp
-    dit_execution.cpp dit_memory.cpp tile_compute.cpp
-    lora.cpp safetensors.cpp snake.cu runtime.cpp scheduler.cpp vae_encoder.cpp vae_tiles.cpp)
+    memory_budget.cpp models.cpp runtime.cpp
+    shape_memory.cpp weight_stream.cpp
+    lora.cpp safetensors.cpp
+    dit_execution.cpp dit_memory.cpp scheduler.cpp tile_compute.cpp
+    snake.cu vae_encoder.cpp vae_tiles.cpp)
 set_target_properties(h3_backend PROPERTIES CUDA_ARCHITECTURES "${H3_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
 target_include_directories(h3_backend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -17,13 +19,18 @@ if(MSVC)
     target_compile_options(h3_backend PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/Zc:__cplusplus>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor>")
 endif()
-add_library(h3_media STATIC audio_io.cpp matroska_input.cpp video_io.cpp webm_video.cpp)
+
+add_library(h3_media STATIC
+    audio_io.cpp matroska_input.cpp video_io.cpp webm_video.cpp)
 set_target_properties(h3_media PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
 target_link_libraries(h3_media PUBLIC h3_backend h3_codecs)
+
 add_executable(ncnn_cuda_h3
-    audio_vae.cpp condition_tables.cpp image_io.cpp main.cpp
-    modulation_builder.cpp pipeline.cpp reference_input.cpp text_encoder.cpp tokenizer.cpp
-    transformer.cpp vae.cpp vision.cpp)
+    main.cpp pipeline.cpp
+    reference_input.cpp text_encoder.cpp
+    tokenizer.cpp vision.cpp
+    condition_tables.cpp modulation_builder.cpp transformer.cpp
+    image_io.cpp audio_vae.cpp vae.cpp)
 target_link_libraries(ncnn_cuda_h3 PRIVATE h3_media)
 if(MSVC)
     # Deep unrolled diffusion graphs use recursive traversal in ncnn.

@@ -1,9 +1,18 @@
+# Keep development utilities and regression fixtures local.
+tools/
+tests/
+
+# The two project documents live at the repository root.
+*.[mM][dD]
+!/README.md
+!/USAGE.md
+
+# Local dependencies, build products and model files
 /build*/
 /.build-tmp/
 /model/
 /ncnn-cuda/
-/src/patches/ncnn-cuda-conv3d.patch
-/src/patches/ncnn-cuda-dispatch-1216.patch
+/src/patches/
 *.log
 *.webm
 *.mkv
