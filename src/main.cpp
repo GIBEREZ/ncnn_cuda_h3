@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <string_view>
 
@@ -32,6 +33,7 @@ void print_usage()
         "  --reference-short-edge N          ref2va image short edge (default: 2048)\n"
         "  --reference-video-short-edge N    ref2va video short edge (default: 768)\n"
         "  --lora PATH                       H3 LoRA .safetensors file (repeat to combine)\n"
+        "  --accelerate N                    2/4 pi-H3 or 6 Turbo V4 DiT forwards, using ../adapters next to the model\n"
         "  --lora-scale VALUE                adapter strengths in --lora order (default: 1)\n"
         "  --bake-modulations TYPE           build a bank only: none, video, audio, both\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
@@ -58,6 +60,7 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
     std::vector<std::string> images, prompts;
     std::vector<int> frame_counts;
     std::vector<float> lora_scales;
+    int accelerate = 0;
     for (int i = 1; i < argc; i++)
     {
         const std::string_view option = argv[i];
@@ -125,6 +128,13 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
                 request.steps = number<int>(error, value, option);
                 request.steps_explicit = true;
             }
+        }
+        else if (option == "--accelerate")
+        {
+            if (accelerate) return fail("specify --accelerate only once");
+            accelerate = number<int>(error, value, option);
+            if (accelerate != 2 && accelerate != 4 && accelerate != 6)
+                return fail("--accelerate expects 2, 4 or 6 DiT forwards");
         }
         else if (option == "--lora")
         {
@@ -225,6 +235,20 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
     else if (!images.empty() || !request.references.empty() || !request.last_image.empty())
         return fail("use -t fl2va or -t ref2va to pass an image");
 
+    if (accelerate)
+    {
+        if (workflow == "ref2va") return fail("--accelerate requires t2va or fl2va");
+        if (!request.loras.empty() || !lora_scales.empty() || request.steps_explicit)
+            return fail("--accelerate selects both the adapter and the schedule. Omit -l, --lora and --lora-scale");
+        auto model = std::filesystem::path(config.model).lexically_normal();
+        if (model.filename().empty()) model = model.parent_path();
+        const auto path = model.parent_path() / "adapters" / (accelerate == 6
+            ? "minimax_h3_turbo_v4_step600_ema.safetensors"
+            : "pi_h3_" + std::to_string(accelerate) + "step_adapter/diffusion_pytorch_model.safetensors");
+        request.loras.push_back({path.string()});
+        request.steps = accelerate + 1;
+        request.steps_explicit = true;
+    }
     if (lora_scales.size() > request.loras.size())
         return fail("too many --lora-scale values");
     for (size_t i = 0; i < lora_scales.size(); i++)

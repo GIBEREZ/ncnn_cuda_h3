@@ -42,7 +42,7 @@ The [pinned backend](https://github.com/GIBEREZ/ncnn-cuda/commit/70192f264923306
     -s '832,480' -f 124 -l 50 -r 42 -o teapot.webm
 ```
 
-Use [the usage guide](USAGE.md) for INT4 setup, keyframes, references, LoRA and memory estimates.
+Use [the usage guide](USAGE.md) for INT4 setup, keyframes, references, [2, 4 and 6-step sampling](USAGE.md#accelerated-sampling), LoRA and memory estimates.
 
 ## Text-to-video benchmark
 

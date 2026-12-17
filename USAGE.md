@@ -2,7 +2,7 @@
 
 [Build the application](README.md#build-from-source) before running these PowerShell examples from the repository root. Quote each resolution so PowerShell passes it as a single argument. Set `CUDA_VISIBLE_DEVICES` before launch to select a physical GPU. The program uses logical device 0.
 
-[Model files](#model-files) · [INT4](#int4-weights) · [Examples](#generate-a-video) · [LoRA](#lora) · [Memory](#memory-planning) · [Options](#command-line-options)
+[Model files](#model-files) · [INT4](#int4-weights) · [Examples](#generate-a-video) · [Acceleration](#accelerated-sampling) · [LoRA](#lora) · [Memory](#memory-planning) · [Options](#command-line-options)
 
 ## Model files
 
@@ -122,9 +122,38 @@ For longer videos, supply keyframes in order with repeated `-i` options. Set one
 
 Replace the example files with your own. Use `--reference-video motion.webm` for a video reference. Its audio track is included when present.
 
+## Accelerated sampling
+
+For T2VA or FL2VA use `--accelerate 2`, `--accelerate 4` or `--accelerate 6`. Each preset selects an adapter, strength 1 and a matching sampling schedule. The number counts actual DiT forwards. Omit `-l`, `--lora` and `--lora-scale`. Ref2VA requires a compatible workflow-specific adapter.
+
+| Preset | Checkpoint | Schedule points | DiT time | End to end |
+| --- | --- | ---: | ---: | ---: |
+| 2 | [pi-H3 2-step VAE](https://huggingface.co/Lakonik/pi-H3/tree/dc5e89e06d898f014f705e6b1108fa5b25f3b396/pi_h3_2step_adapter) | 3 | 61.44 s | 164.97 s |
+| 4 | [pi-H3 4-step VAE](https://huggingface.co/Lakonik/pi-H3/tree/dc5e89e06d898f014f705e6b1108fa5b25f3b396/pi_h3_4step_adapter) | 5 | 110.46 s | 218.53 s |
+| 6 | [Turbo V4 step 600 EMA](https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora/blob/43a74557ac3f6539db8e0f2a959d03feb7a81480/minimax_h3_turbo_v4_step600_ema.safetensors) | 7 | 161.06 s | 268.49 s |
+
+These W4A8 timings use an RTX 4080 SUPER, 832 × 480, 124 frames and seed 42. The 6-step run reused a modulation bank. Its first run took 582.94 s including 308.11 s to prepare that bank.
+
+Place `adapters/` next to the selected model directory. For pi-H3, put [the shared parameters](https://huggingface.co/nihui-szyl/h3-ncnn/blob/61c41b418728c618d89d8626f706f0144a2c3c4c/h3/transformer/pi-h3.safetensors) under `transformer/` inside the selected model. Use the VAE versions of the adapters. The DWD checkpoints need a separate pixel refiner.
+
+```text
+model/
+    h3-int4/transformer/pi-h3.safetensors
+    adapters/
+        pi_h3_2step_adapter/diffusion_pytorch_model.safetensors
+        pi_h3_4step_adapter/diffusion_pytorch_model.safetensors
+        minimax_h3_turbo_v4_step600_ema.safetensors
+```
+
+```powershell
+$env:NCNN_CUDA_GEMM_W4A8 = '1'
+.\run.ps1 -m model/h3-int4 -t t2va --accelerate 4 -s '832,480' -f 124 -r 42 `
+    -p 'A red ceramic teapot rotates on a table.' --ram-budget 14336 --vram-budget 13312 -o teapot-4.webm
+```
+
 ## LoRA
 
-Use floating-point model weights for LoRA. The runtime applies the updates as it loads the model.
+The runtime applies LoRA updates to floating-point weights during loading. For W4A16 and W4A8 it preserves the packed DiT weights and adds the low-rank contribution on the GPU using BF16 factors and FP32 accumulation.
 
 ```powershell
 .\run.ps1 -m model/h3 -t t2va --lora adapter.safetensors --lora-scale 0.8 `
@@ -176,6 +205,7 @@ Run `.\run.ps1 -h` to see the available options.
 | `-s WIDTH,HEIGHT` | Positive multiples of 32, up to 4096 on either axis |
 | `-f N` | Frames per segment, default 124. Requests from 6 to 345 round up to the next valid length of `17n + 5`, starting at 22. |
 | `-l N` | Schedule points including zero, default 50 or the adapter preset |
+| `--accelerate N` | Select 2, 4 or 6 DiT forwards for T2VA or FL2VA |
 | `-r N` | Sampling seed, default 42 |
 | `-g 0` | Logical device 0. Set `CUDA_VISIBLE_DEVICES` before launch to select a physical GPU. |
 | `-i PATH`, `--last-image PATH` | Ordered keyframes or reference images, and an optional final FL2VA frame |
