@@ -148,6 +148,11 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
             return nullptr;
         }
     }
+    if (reader->loaded_adapter_bytes() != stage.adapter_bytes)
+    {
+        error = "loaded INT4 LoRA factors differ from the memory plan for " + base;
+        return nullptr;
+    }
     if (net->load_model(*reader) || !reader->complete())
     {
         error = "cannot load all CUDA model weights from " + base + ".ncnn.bin";

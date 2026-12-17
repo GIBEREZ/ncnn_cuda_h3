@@ -42,6 +42,8 @@ struct StageMemory
     std::set<std::string> native_bf16;
     size_t w8a8 = 0;
     size_t int4 = 0;
+    uint64_t adapter_bytes = 0;
+    uint64_t adapter_scratch = 0;
     // A nonzero entry is the length of an independently row-tiled region.
     std::vector<unsigned char> tile_lengths;
     int ffn_rows = 0;

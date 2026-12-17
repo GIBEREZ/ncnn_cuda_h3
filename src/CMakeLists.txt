@@ -1,7 +1,7 @@
 add_library(h3_backend STATIC
     memory_budget.cpp models.cpp runtime.cpp
     shape_memory.cpp weight_stream.cpp
-    lora.cpp safetensors.cpp
+    lora.cpp lora_residual.cpp safetensors.cpp
     dit_execution.cpp dit_memory.cpp scheduler.cpp tile_compute.cpp
     snake.cu vae_encoder.cpp vae_tiles.cpp)
 set_target_properties(h3_backend PROPERTIES CUDA_ARCHITECTURES "${H3_CUDA_ARCHITECTURES}"

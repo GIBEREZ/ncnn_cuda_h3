@@ -87,7 +87,7 @@ bool select_dit_plan(std::string& error, StageMemory& stage, const MemoryGraph& 
             trial.adaln_peak = std::max(trial.adaln_peak, usage.adaln_peak);
             trial.quant_scratch = std::max(trial.quant_scratch, usage.quant_scratch);
         }
-        trial.workspace = cuda_reserve + trial.live_peak;
+        trial.workspace = cuda_reserve + trial.live_peak + trial.adapter_scratch;
         place_weights(trial, spans, candidates, budget);
         if (!best.ffn_rows || rank(trial) < rank(best)) best = std::move(trial);
         if (best.streamed.empty() && best.workspace + best.resident <= budget) break;
@@ -206,6 +206,14 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
             {
                 ++stage.int4;
                 const uint64_t n = node.integer(error, 8), k = node.integer(error, 9);
+                if (lora && dit)
+                {
+                    const uint64_t rank = lora->residual_rank(component, node.name);
+                    // The low-rank factors stay on the device even when the
+                    // corresponding INT4 base projection streams per forward.
+                    stage.adapter_bytes += 2 * rank * (n + k);
+                    stage.adapter_scratch = std::max(stage.adapter_scratch, 2 * projection_rows[i] * rank);
+                }
                 bytes = n * ((k + 1) / 2);
                 // Bias, block divisors and optional input multipliers are FP32 on CUDA.
                 for (size_t j = 1; j < weights.size(); ++j)
@@ -238,6 +246,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
             }
         }
         if (!error.empty()) return {};
+        stage.resident += stage.adapter_bytes;
         stage.workspace += activation_scratch;
         stage.host += base + retained + staging + (lora ? lora->loading_workspace(component) : 0);
         // Page the largest projections first. Group accounting reserves both
@@ -276,6 +285,9 @@ void print_memory_plan(const MemoryPlan& plan, bool)
         std::fprintf(stderr, "  %-36s RAM ~%llu, VRAM ~%llu (resident %llu, workspace %llu, staging %llu), stream %llu in %zu layers, W8A8 %zu, INT4 %zu\n",
             model_path(static_cast<Component>(i)), mib(s.host), mib(s.resident + s.workspace + s.largest_layer),
             mib(s.resident), mib(s.workspace), mib(s.largest_layer), mib(s.stream_bytes), s.streamed.size(), s.w8a8, s.int4);
+        if (s.adapter_bytes)
+            std::fprintf(stderr, "    INT4 LoRA: %llu MiB resident BF16 factors, %llu MiB scratch\n",
+                mib(s.adapter_bytes), mib(s.adapter_scratch));
         if (s.ffn_rows)
             std::fprintf(stderr, "    DiT rows per tile: AdaLN %d, FFN %d; live peak %llu MiB at %s "
                 "(AdaLN %llu, FFN %llu, max quant scratch %llu included), reserve %llu MiB\n",

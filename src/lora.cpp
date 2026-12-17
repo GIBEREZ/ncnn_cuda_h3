@@ -10,6 +10,7 @@
 #include <paramdict.h>
 
 #include <algorithm>
+#include <climits>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -375,6 +376,7 @@ struct Lora::Impl
     std::unique_ptr<SafeTensors> pi_base;
     std::string bank_key;
     std::map<Component, Patches> patches;
+    std::map<Component, std::map<std::string, std::vector<Patch>>> residuals;
     std::map<Component, uint64_t> workspace;
 };
 
@@ -421,6 +423,65 @@ uint64_t Lora::loading_workspace(Component component) const
 {
     const auto it = impl_->workspace.find(component);
     return it == impl_->workspace.end() ? 0 : it->second;
+}
+
+int Lora::residual_rank(Component component, const std::string& name) const
+{
+    const auto stage = impl_->residuals.find(component);
+    if (stage == impl_->residuals.end()) return 0;
+    const auto target = stage->second.find(name);
+    if (target == stage->second.end()) return 0;
+    int rank = 0;
+    for (const auto& patch : target->second) rank += patch.down->shape[0];
+    return rank;
+}
+
+bool Lora::residual_factors(Component component, const std::string& name, ncnn::Mat& down, ncnn::Mat& up) const
+{
+    const int rank = residual_rank(component, name);
+    if (!rank) return false;
+    const auto& updates = impl_->residuals.at(component).at(name);
+    const int k = updates.front().cols, n = updates.front().rows;
+    down.create(k, rank, size_t(2));
+    up.create(rank, n, size_t(2));
+    if (down.empty() || up.empty()) return false;
+    const auto store = [](float value, uint16_t& dst) {
+        if (!std::isfinite(value)) return false;
+        dst = ncnn::float32_to_bfloat16(round_bf16(value));
+        return (dst & 0x7f80u) != 0x7f80u;
+    };
+    int offset = 0;
+    for (const auto& patch : updates)
+    {
+        const int r = patch.down->shape[0];
+        std::vector<float> block(size_t(kMergeRows) * std::max(k, r));
+        for (int row = 0; row < r;)
+        {
+            const int count = std::min(kMergeRows, r - row);
+            if (!read_adapter(patch, *patch.down, size_t(row) * k, size_t(count) * k, block.data())) return false;
+            auto* dest = down.row<uint16_t>(offset + row);
+            for (size_t i = 0; i < size_t(count) * k; ++i)
+                if (!store(block[i], dest[i])) return false;
+            row += count;
+        }
+        // ComfyUI fuses Q/K/V and swaps the two SwiGLU projections. Keep
+        // individual reads within a half so read_up can permute them safely.
+        for (int row = 0; row < n;)
+        {
+            const int end = patch.swap_gate && row < n / 2 ? n / 2 : n;
+            const int count = std::min(kMergeRows, end - row);
+            if (!read_up(patch, row, count, block.data())) return false;
+            for (int y = 0; y < count; ++y)
+            {
+                auto* dest = up.row<uint16_t>(row + y) + offset;
+                for (int j = 0; j < r; ++j)
+                    if (!store(block[size_t(y) * r + j] * patch.scale, dest[j])) return false;
+            }
+            row += count;
+        }
+        offset += r;
+    }
+    return true;
 }
 
 bool Lora::configure(std::string& error, const std::string& model, bool reference)
@@ -474,11 +535,37 @@ bool Lora::configure(std::string& error, const std::string& model, bool referenc
                 return fail("incompatible LoRA weight target: " + layer);
             if (adapter.strength == 0.f)
                 return true;
-            if (patch.span.packed_int4 || (patch.span.tag != 0 && patch.span.tag != 0x0002C056u
-                && patch.span.tag != kBf16Tag && patch.span.tag != kF16Tag))
-                return fail("LoRA requires FP32, FP16 or BF16 weights at " + layer);
             patch.file = &adapter.file;
             patch.cast_bf16 = adapter.pi;
+            if (patch.span.packed_int4)
+            {
+                const auto* target_node = node(component, layer);
+                if (!patch.up || component != core || index || !target_node || target_node->inputs.size() != 1
+                    || target_node->integer(error, 2) || target_node->integer(error, 11)
+                    || target_node->integer(error, 13) || target_node->integer(error, 14)
+                    || (target_node->integer(error, 31) & 4))
+                    return fail("unsupported packed LoRA projection at " + layer);
+                float gemm_alpha = 1.f;
+                const auto alpha = target_node->parameters.find(0);
+                if (alpha != target_node->parameters.end() && !parse_float(alpha->second, gemm_alpha))
+                    return fail("invalid packed Gemm alpha at " + layer);
+                patch.scale *= gemm_alpha;
+                if (!std::isfinite(patch.scale)) return fail("invalid packed LoRA scale at " + layer);
+                auto& updates = lora.residuals[component][layer];
+                for (const auto& other : updates)
+                    if (other.file == patch.file) return fail("duplicate LoRA weight target: " + layer);
+                const uint64_t rank = uint64_t(residual_rank(component, layer)) + patch.down->shape[0];
+                if (rank * std::max(patch.rows, patch.cols) > INT_MAX)
+                    return fail("combined residual rank is too large at " + layer);
+                updates.push_back(patch);
+                auto& peak = lora.workspace[component];
+                peak = std::max<uint64_t>(peak, 2 * rank * (uint64_t(patch.cols) + patch.rows)
+                    + 4ull * kMergeRows * std::max(patch.cols, patch.down->shape[0]));
+                return true;
+            }
+            if (patch.span.tag != 0 && patch.span.tag != 0x0002C056u
+                && patch.span.tag != kBf16Tag && patch.span.tag != kF16Tag)
+                return fail("unsupported LoRA weight format at " + layer);
             // Merge all adapters against the original file offsets, including Pika.
             auto& group = lora.patches[component][patch.span.offset];
             for (const auto& previous : group)

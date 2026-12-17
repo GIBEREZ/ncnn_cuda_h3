@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "weight_stream.h"
 #include "lora.h"
+#include "lora_residual.h"
 #include <gemm_cuda.h>
 #include <modelbin.h>
 #include <net.h>
@@ -85,6 +86,22 @@ int ModelReader::load_packed(ncnn::Layer& layer, const std::vector<WeightSpan>& 
     return cursor == data.get() + bytes ? 0 : -1;
 }
 
+int ModelReader::load_residual(const std::string& name, std::shared_ptr<LoraResidual>& residual)
+{
+    residual.reset();
+    if (!lora_ || !lora_->residual_rank(component_, name)) return 0;
+    ncnn::Mat down, up;
+    if (!lora_->residual_factors(component_, name, down, up))
+    {
+        std::fprintf(stderr, "Invalid low-rank factors at %s\n", name.c_str());
+        return -1;
+    }
+    residual = std::make_shared<LoraResidual>();
+    const int ret = residual->load(down, up);
+    if (!ret) loaded_adapter_bytes_ += 2 * (uint64_t(down.w) * down.h + uint64_t(up.w) * up.h);
+    return ret;
+}
+
 namespace
 {
 // For an aligned BF16 B matrix the standard model reader would first expand
@@ -111,7 +128,28 @@ private:
     mutable bool first_ = true;
 };
 
-class StreamedGemm final : public ncnn::Gemm_cuda
+// Keep the model's packed Gemm untouched. Compute the low-rank update
+// from the original input before the caller consumes the projection.
+class AdaptedGemm : public ncnn::Gemm_cuda
+{
+public:
+    std::shared_ptr<LoraResidual> residual;
+
+    int forward(const ncnn::CudaMat& x, ncnn::CudaMat& y, const ncnn::Option& opt) const override
+    {
+        const int ret = Gemm_cuda::forward(x, y, opt);
+        return ret || !residual ? ret : residual->add(x, y, opt);
+    }
+
+    int forward(const std::vector<ncnn::CudaMat>& x, std::vector<ncnn::CudaMat>& y,
+        const ncnn::Option& opt) const override
+    {
+        const int ret = Gemm_cuda::forward(x, y, opt);
+        return ret || !residual ? ret : residual->add(x[0], y[0], opt);
+    }
+};
+
+class StreamedGemm final : public AdaptedGemm
 {
 public:
     explicit StreamedGemm(ModelReader& reader) : reader_(reader) {}
@@ -124,7 +162,8 @@ public:
             spans_ = &it->second;
             params_ = pd;
         }
-        return Gemm_cuda::load_param(pd);
+        const int ret = Gemm_cuda::load_param(pd);
+        return ret ? ret : reader_.load_residual(name, residual);
     }
 
     int load_model(const ncnn::ModelBin& mb) override
@@ -152,8 +191,8 @@ public:
 
     int forward(const ncnn::CudaMat& input, ncnn::CudaMat& output, const ncnn::Option& opt) const override
     {
-        if (!spans_) return Gemm_cuda::forward(input, output, opt);
-        ncnn::Gemm_cuda layer;
+        if (!spans_) return AdaptedGemm::forward(input, output, opt);
+        AdaptedGemm layer;
         const int ret = prepare(layer, opt);
         return ret ? ret : layer.forward(input, output, opt);
     }
@@ -161,17 +200,18 @@ public:
     int forward(const std::vector<ncnn::CudaMat>& inputs, std::vector<ncnn::CudaMat>& outputs,
         const ncnn::Option& opt) const override
     {
-        if (!spans_) return Gemm_cuda::forward(inputs, outputs, opt);
-        ncnn::Gemm_cuda layer;
+        if (!spans_) return AdaptedGemm::forward(inputs, outputs, opt);
+        AdaptedGemm layer;
         const int ret = prepare(layer, opt);
         return ret ? ret : layer.forward(inputs, outputs, opt);
     }
 
     bool streamed() const { return spans_ != nullptr; }
 
-    int prepare(ncnn::Gemm_cuda& layer, ncnn::Option opt) const
+    int prepare(AdaptedGemm& layer, ncnn::Option opt) const
     {
         reader_.record_stream_load();
+        layer.residual = residual;
         opt.use_bf16_storage = bf16_storage_;
         opt.use_fp16_storage = fp16_storage_;
         if (layer.load_param(params_)) return -1;
@@ -224,7 +264,7 @@ bool pin_streamed_gemm(std::string& error, const ncnn::Layer& source, const ncnn
     owner.reset();
     const auto* projection = dynamic_cast<const StreamedGemm*>(&source);
     if (!projection || !projection->streamed()) return true;
-    auto layer = std::make_unique<ncnn::Gemm_cuda>();
+    auto layer = std::make_unique<AdaptedGemm>();
     if (projection->prepare(*layer, opt))
     {
         error = "cannot load tiled projection " + source.name;
@@ -236,7 +276,7 @@ bool pin_streamed_gemm(std::string& error, const ncnn::Layer& source, const ncnn
 
 bool register_streamed_gemm(ncnn::Net& net, ModelReader& reader)
 {
-    if (reader.stage.streamed.empty() && reader.stage.native_bf16.empty()) return true;
+    if (reader.stage.streamed.empty() && reader.stage.native_bf16.empty() && !reader.stage.adapter_bytes) return true;
     return net.register_custom_layer("Gemm", [](void* userdata) -> ncnn::Layer* {
         return new StreamedGemm(*static_cast<ModelReader*>(userdata));
     }, nullptr, &reader) == 0;
