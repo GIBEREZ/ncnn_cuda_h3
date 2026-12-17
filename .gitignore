@@ -1,0 +1,15 @@
+/build*/
+/.build-tmp/
+/model/
+/ncnn-cuda/
+/src/patches/ncnn-cuda-conv3d.patch
+/src/patches/ncnn-cuda-dispatch-1216.patch
+*.log
+*.webm
+*.mkv
+*.mp4
+*.safetensors
+__pycache__/
+/.vs/
+/.idea/
+CMakeUserPresets.json
