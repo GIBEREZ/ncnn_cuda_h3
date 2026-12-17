@@ -1,5 +1,6 @@
 add_library(h3_backend STATIC
     weight_stream.cpp memory_budget.cpp shape_memory.cpp models.cpp
+    dit_execution.cpp dit_memory.cpp tile_compute.cpp
     lora.cpp safetensors.cpp snake.cu runtime.cpp scheduler.cpp vae_encoder.cpp vae_tiles.cpp)
 set_target_properties(h3_backend PROPERTIES CUDA_ARCHITECTURES "${H3_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS OFF)

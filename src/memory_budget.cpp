@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory_budget.h"
+#include "dit_execution.h"
+#include "dit_memory.h"
 #include "runtime.h"
 #include "scheduler.h"
 #include "lora.h"
@@ -7,11 +9,96 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <climits>
+#include <tuple>
 
 namespace h3
 {
-// Reserve workspace for concurrently live activations, CUDA handles and operator scratch.
-// These estimates are for admission and streaming, not exact allocator peaks.
+namespace
+{
+constexpr uint64_t cuda_reserve = 1280 * kMiB;
+struct TokenLayout
+{
+    uint64_t rows, text, audio;
+};
+struct Candidate
+{
+    std::string name;
+    uint64_t bytes;
+    // Both streamed FFN projections must be present during a tile loop.
+    size_t group;
+};
+
+void place_weights(StageMemory& stage, const WeightSpans& spans, const std::vector<Candidate>& candidates,
+    uint64_t budget)
+{
+    std::map<size_t, uint64_t> pinned;
+    for (const auto& c : candidates)
+    {
+        if (stage.resident + stage.workspace + stage.largest_layer <= budget) break;
+        auto& group_bytes = pinned[c.group];
+        group_bytes += c.bytes;
+        stage.largest_layer = std::max(stage.largest_layer, group_bytes);
+        stage.resident -= c.bytes;
+        stage.stream_bytes += c.bytes;
+        stage.streamed.emplace(c.name, spans.at(c.name));
+        stage.native_bf16.erase(c.name);
+    }
+}
+
+bool select_dit_plan(std::string& error, StageMemory& stage, const MemoryGraph& graph,
+    const std::vector<TokenLayout>& layouts, const WeightSpans& spans, const std::vector<Candidate>& candidates,
+    uint64_t budget, bool w4a8)
+{
+    uint64_t max_rows = 0;
+    for (const auto& layout : layouts) max_rows = std::max(max_rows, layout.rows);
+    if (!max_rows || max_rows > INT_MAX / (2 * kDiTWidth))
+    {
+        error = "DiT final modulation exceeds the CUDA tensor limit; reduce frames or resolution";
+        return false;
+    }
+    // Only row-local operators can be tiled. The full attention sequence and
+    // the final modulation still have to fit. Never request an oversized Gemm.
+    std::set<int, std::greater<int>> caps { 32768, 16384, 8192, 4096, 2048, 1024 };
+    if (max_rows <= INT_MAX / (2 * kDiTFfnWidth)) caps.insert(int(max_rows));
+    StageMemory best;
+    const auto rank = [budget](const StageMemory& s) {
+        const uint64_t need = s.resident + s.workspace + s.largest_layer;
+        // First fit. Then minimize PCIe/disk traffic. Prefer fewer dispatches
+        // if two candidates have the same residency.
+        return std::make_tuple(need > budget ? need - budget : 0, s.stream_bytes, -s.ffn_rows);
+    };
+    for (int cap : caps)
+    {
+        if (uint64_t(cap) > max_rows) continue;
+        auto trial = stage;
+        trial.ffn_rows = cap;
+        for (const auto& layout : layouts)
+        {
+            const auto usage = estimate_dit_memory(error, graph, stage.tile_lengths, layout.rows,
+                layout.text, cap, w4a8, layout.audio);
+            if (!error.empty()) return false;
+            if (usage.peak > trial.live_peak)
+            {
+                trial.live_peak = usage.peak;
+                trial.peak_layer = usage.peak_layer;
+            }
+            trial.ffn_peak = std::max(trial.ffn_peak, usage.ffn_peak);
+            trial.adaln_peak = std::max(trial.adaln_peak, usage.adaln_peak);
+            trial.quant_scratch = std::max(trial.quant_scratch, usage.quant_scratch);
+        }
+        trial.workspace = cuda_reserve + trial.live_peak;
+        place_weights(trial, spans, candidates, budget);
+        if (!best.ffn_rows || rank(trial) < rank(best)) best = std::move(trial);
+        if (best.streamed.empty() && best.workspace + best.resident <= budget) break;
+    }
+    stage = std::move(best);
+    return true;
+}
+}
+
+// DiT replays blob lifetimes. Other stages retain their component-specific
+// estimates. All stages include a reserve for CUDA handles and allocator slack.
 MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
     const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate)
 {
@@ -25,10 +112,11 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
     const char* mode = std::getenv("NCNN_CUDA_GEMM_W4A8");
     const bool w4a8 = mode && std::strcmp(mode, "1") == 0;
     std::array<uint64_t, size_t(Component::Count)> projection_rows {};
+    std::array<std::vector<TokenLayout>, size_t(Component::Count)> layouts;
     const auto use = [&](Component c, uint64_t temporary, uint64_t host = 0, uint64_t rows = 0) {
         auto& stage = plan.stages[size_t(c)];
         stage.used = true;
-        stage.workspace = std::max(stage.workspace, 1280 * kMiB + temporary);
+        stage.workspace = std::max(stage.workspace, cuda_reserve + temporary);
         stage.host = std::max(stage.host, host);
         projection_rows[size_t(c)] = std::max(projection_rows[size_t(c)], rows);
     };
@@ -44,25 +132,33 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
         const uint64_t pixels = uint64_t(w.width) * w.height;
         const uint64_t video = pixels / 1024 * video_latent_frames(w.frames);
         const uint64_t text = w.text_rows;
-        uint64_t rows = text + video + 2 * w.audio_frames;
+        uint64_t audio = 2 * w.audio_frames;
+        uint64_t rows = text + video;
         for (const auto& r : w.references)
         {
             if (r.frames)
             {
-                const uint64_t d = r.frames == 1 ? 1 : (r.frames + 16) / 17 * 5;
+                // Match encode_video(), including the two-latent tail.
+                const int aligned = std::max(1, (r.frames - kVaeTailFrames) / kVaeClipFrames)
+                    * kVaeClipFrames + kVaeTailFrames;
+                const int chunks = (std::min(r.frames, aligned) + kVaeClipFrames - 1) / kVaeClipFrames;
+                const uint64_t d = r.frames == 1 ? 1 : (chunks - 1) * kVaeClipLatents + kVaeTailLatents;
                 rows += uint64_t(r.width) * r.height / 1024 * d;
                 use(r.frames == 1 ? Component::VideoEncoder : Component::TemporalVideoEncoder, 1024 * kMiB);
             }
             if (r.samples)
             {
-                rows += 2 * ((uint64_t(r.samples) + 799) / 800);
+                audio += 2 * ((uint64_t(r.samples) + 799) / 800);
                 use(Component::AudioEncoder, 512 * kMiB, 0, (uint64_t(r.samples) + 799) / 800);
             }
         }
         if (w.max_vision_patches)
             use(Component::Vision, uint64_t(w.max_vision_patches) * 160 * 1024, w.resized_vision_bytes, w.max_vision_patches);
         use(Component::Text, text * 256 * 1024 + text * text * 4, text * 5120 * 20 + text * text * 4, text);
-        use(w.ref2va ? Component::ReferenceTransformerCore : Component::TransformerCore, rows * 224 * 1024, 0, rows);
+        rows += audio;
+        const auto dit = w.ref2va ? Component::ReferenceTransformerCore : Component::TransformerCore;
+        layouts[size_t(dit)].push_back({ rows, text, audio });
+        use(dit, 0, 0, rows);
         use(Component::AudioDecoder, uint64_t(w.audio_frames) * 2 * kMiB, 0, w.audio_frames);
         use(Component::VideoDecoder, 1024 * kMiB, pixels * 28 * 3 * 4 * 4);
         retained += text * 5120 * 4 + rows * 96 * 4;
@@ -79,11 +175,23 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
         WeightSpans spans;
         inspect_weight_storage(error, path + ".ncnn.bin", *graph, &spans);
         if (!error.empty()) return {};
-        struct Candidate { std::string name; uint64_t bytes; };
+        const bool dit = !layouts[i].empty();
+        if (dit)
+        {
+            stage.tile_lengths = find_dit_tiles(error, *graph);
+            if (!error.empty()) return {};
+            if (std::count(stage.tile_lengths.begin(), stage.tile_lengths.end(), 2) != kDiTBlocks
+                || std::count(stage.tile_lengths.begin(), stage.tile_lengths.end(), 5) != kDiTBlocks + 2)
+            {
+                error = "unsupported DiT graph: expected 50 AdaLN and 52 FFN regions in " + path;
+                return {};
+            }
+        }
         std::vector<Candidate> candidates;
         uint64_t staging = 0, activation_scratch = 0;
-        for (const auto& node : graph->nodes)
+        for (size_t jnode = 0; jnode < graph->nodes.size(); ++jnode)
         {
+            const auto& node = graph->nodes[jnode];
             const auto it = spans.find(node.name);
             if (it == spans.end()) continue;
             const auto& weights = it->second;
@@ -105,7 +213,7 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
                 // Resident ModelBin can temporarily hold both the packed file
                 // buffer and its Mat. No dense FP32 version of B is materialized.
                 staging = std::max(staging, 2 * bytes);
-                if (w4a8)
+                if (w4a8 && !dit)
                 {
                     const auto group = 32u << (node.integer(error, 18) % 10);
                     const auto groups = (k + group - 1) / group;
@@ -124,24 +232,26 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
             }
             stage.resident += bytes;
             if (constant_b)
-                candidates.push_back({node.name, bytes});
+            {
+                const bool down = dit && jnode >= 4 && stage.tile_lengths[jnode - 4] == 5;
+                candidates.push_back({node.name, bytes, down ? jnode - 4 : jnode});
+            }
         }
         if (!error.empty()) return {};
         stage.workspace += activation_scratch;
         stage.host += base + retained + staging + (lora ? lora->loading_workspace(component) : 0);
-        // Keep as many weights as possible resident while reserving one streamed projection.
+        // Page the largest projections first. Group accounting reserves both
+        // FFN projections whenever both are streamed.
         std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
             return a.bytes > b.bytes;
         });
-        for (const auto& c : candidates)
+        if (dit)
         {
-            if (stage.resident + stage.workspace + stage.largest_layer <= plan.vram_budget) break;
-            stage.largest_layer = std::max(stage.largest_layer, c.bytes);
-            stage.resident -= c.bytes;
-            stage.stream_bytes += c.bytes;
-            stage.streamed.emplace(c.name, spans.at(c.name));
-            stage.native_bf16.erase(c.name);
+            if (!select_dit_plan(error, stage, *graph, layouts[i], spans, candidates, plan.vram_budget, w4a8))
+                return {};
         }
+        else
+            place_weights(stage, spans, candidates, plan.vram_budget);
         if (stage.resident + stage.workspace + stage.largest_layer > plan.vram_budget || stage.host > plan.ram_budget)
         {
             plan.feasible = false;
@@ -166,6 +276,11 @@ void print_memory_plan(const MemoryPlan& plan, bool)
         std::fprintf(stderr, "  %-36s RAM ~%llu, VRAM ~%llu (resident %llu, workspace %llu, staging %llu), stream %llu in %zu layers, W8A8 %zu, INT4 %zu\n",
             model_path(static_cast<Component>(i)), mib(s.host), mib(s.resident + s.workspace + s.largest_layer),
             mib(s.resident), mib(s.workspace), mib(s.largest_layer), mib(s.stream_bytes), s.streamed.size(), s.w8a8, s.int4);
+        if (s.ffn_rows)
+            std::fprintf(stderr, "    DiT rows per tile: AdaLN %d, FFN %d; live peak %llu MiB at %s "
+                "(AdaLN %llu, FFN %llu, max quant scratch %llu included), reserve %llu MiB\n",
+                kAdaLNTileRows, s.ffn_rows, mib(s.live_peak), s.peak_layer.c_str(), mib(s.adaln_peak),
+                mib(s.ffn_peak), mib(s.quant_scratch), mib(cuda_reserve));
     }
 }
 }

@@ -42,6 +42,11 @@ struct StageMemory
     std::set<std::string> native_bf16;
     size_t w8a8 = 0;
     size_t int4 = 0;
+    // A nonzero entry is the length of an independently row-tiled region.
+    std::vector<unsigned char> tile_lengths;
+    int ffn_rows = 0;
+    uint64_t live_peak = 0, ffn_peak = 0, adaln_peak = 0, quant_scratch = 0;
+    std::string peak_layer;
 };
 
 struct MemoryPlan

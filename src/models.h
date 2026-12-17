@@ -17,6 +17,7 @@ namespace h3
 {
 class ModelReader;
 class Lora;
+struct ModelInput;
 
 class H3ModelSet
 {
@@ -30,6 +31,8 @@ public:
     }
     int device() const { return gpu_; }
     ncnn::Net* prepare(std::string& error, Component component);
+    bool run_dit(std::string& error, Component component, const std::vector<ModelInput>& inputs,
+        std::vector<ncnn::Mat>& outputs);
     void release();
     void set_lora(const Lora* lora) { lora_ = lora; }
     const Lora* lora() const { return lora_; }
@@ -41,6 +44,7 @@ private:
     const Lora* lora_ = nullptr;
     MemoryPlan memory_plan_ {};
     Component loaded_ = Component::Count;
+    std::unique_ptr<ncnn::CudaAllocator> dit_pool_;
     std::unique_ptr<ModelReader> weights_;
     std::unique_ptr<ncnn::Net> net_;
 };

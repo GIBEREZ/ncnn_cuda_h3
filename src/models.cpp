@@ -8,6 +8,7 @@
 #include "weight_stream.h"
 
 #include <net.h>
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 
@@ -82,6 +83,7 @@ void H3ModelSet::release()
 {
     net_.reset();
     weights_.reset();
+    dit_pool_.reset();
     loaded_ = Component::Count;
 }
 
@@ -104,6 +106,22 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     // ncnn-cuda shares a small stream-ordered pool across extractors. In
     // particular, SDPA can release scratch instead of retaining it per block.
     opt.use_local_pool_allocator = true;
+    if (!stage.tile_lengths.empty())
+    {
+        // A stage-local pool can retain reusable tile buffers across weight
+        // uploads without holding them through VAE decoding. This threshold
+        // is a cache limit at synchronization points, not an extra allocation.
+        auto pool = std::make_unique<ncnn::CudaAllocator>();
+        if (!pool->create(gpu_, std::min(stage.live_peak, 1024 * kMiB)))
+            dit_pool_ = std::move(pool);
+        opt.blob_cudaallocator = dit_pool_ ? dit_pool_.get() : ncnn::CudaAllocator::get_device_pool(gpu_);
+        opt.workspace_cudaallocator = opt.blob_cudaallocator;
+        if (!opt.workspace_cudaallocator)
+        {
+            error = "CUDA memory pools are unavailable for tiled DiT execution";
+            return nullptr;
+        }
+    }
     opt.use_winograd_convolution = false;
     opt.lightmode = true;
     std::fprintf(stderr, "Loading %s (%s, %zu streamed Gemm layers, %zu W8A8, %zu INT4)\n", model_path(component),

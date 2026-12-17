@@ -2,10 +2,11 @@
 #pragma once
 #include "memory_budget.h"
 #include <datareader.h>
+#include <atomic>
 #include <fstream>
 #include <mutex>
 
-namespace ncnn { class Layer; class Net; }
+namespace ncnn { class Layer; class Net; class Option; }
 namespace h3
 {
 class ModelReader final : public ncnn::DataReader
@@ -17,6 +18,8 @@ public:
     bool skip(const std::vector<WeightSpan>& spans);
     bool payload(const WeightSpan& span, void* dst, size_t bytes) const;
     int load_packed(ncnn::Layer& layer, const std::vector<WeightSpan>& spans) const;
+    size_t stream_loads() const { return stream_loads_.load(std::memory_order_relaxed); }
+    void record_stream_load() const { stream_loads_.fetch_add(1, std::memory_order_relaxed); }
     const StageMemory& stage;
 
 private:
@@ -24,8 +27,13 @@ private:
     const Lora* lora_;
     mutable std::ifstream file_;
     mutable std::mutex mutex_;
+    mutable std::atomic<size_t> stream_loads_ { 0 };
     mutable uint64_t offset_ = 0;
     uint64_t length_ = 0;
 };
 bool register_streamed_gemm(ncnn::Net& net, ModelReader& reader);
+// A streamed projection stays alive across all tiles of this invocation. For
+// resident layers the caller continues using source and owner remains empty.
+bool pin_streamed_gemm(std::string& error, const ncnn::Layer& source, const ncnn::Option& opt,
+    std::unique_ptr<ncnn::Layer>& owner);
 }

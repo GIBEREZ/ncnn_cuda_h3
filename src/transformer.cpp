@@ -87,15 +87,14 @@ bool Transformer::predict(std::string& error, const ncnn::Mat& video, const ncnn
         adaln.row(i)[index * 3 + layout_.tags[i]] = 1.f;
     }
 
-    // Run the full sequence on every step. The graph casts the two FP32 latent
-    // projections to BF16 before joining them with the refined text tokens.
+    // Attention keeps the full sequence. The DiT executor tiles only regions
+    // where each row is independent of the other rows.
     std::vector<ModelInput> inputs = { { "video", video, true }, { "audio", audio, true }, { "text", text },
         { "adaln_selector", adaln }, { "time_selector", selector }, { "cos", cos_ }, { "sin", sin_ } };
     if (!bank_.bind(error, step, inputs))
         return false;
-    const auto* net = models_.prepare(error, component_);
     std::vector<ncnn::Mat> outputs;
-    if (!net || !run_model(error, *net, inputs, { "video_velocity", "audio_velocity" }, outputs))
+    if (!models_.run_dit(error, component_, inputs, outputs))
         return false;
     if (outputs.size() != 2 || !matches_latent(outputs[0], video.w, video.h)
         || !matches_latent(outputs[1], audio.w, audio.h))

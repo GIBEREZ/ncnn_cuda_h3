@@ -167,9 +167,11 @@ public:
         return ret ? ret : layer.forward(inputs, outputs, opt);
     }
 
-private:
+    bool streamed() const { return spans_ != nullptr; }
+
     int prepare(ncnn::Gemm_cuda& layer, ncnn::Option opt) const
     {
+        reader_.record_stream_load();
         opt.use_bf16_storage = bf16_storage_;
         opt.use_fp16_storage = fp16_storage_;
         if (layer.load_param(params_)) return -1;
@@ -206,12 +208,30 @@ private:
         const int ret = layer.load_model(mb);
         return ret ? ret : layer.create_pipeline(opt);
     }
+
+private:
     ModelReader& reader_;
     bool bf16_storage_ = false;
     bool fp16_storage_ = false;
     const std::vector<WeightSpan>* spans_ = nullptr;
     ncnn::ParamDict params_;
 };
+}
+
+bool pin_streamed_gemm(std::string& error, const ncnn::Layer& source, const ncnn::Option& opt,
+    std::unique_ptr<ncnn::Layer>& owner)
+{
+    owner.reset();
+    const auto* projection = dynamic_cast<const StreamedGemm*>(&source);
+    if (!projection || !projection->streamed()) return true;
+    auto layer = std::make_unique<ncnn::Gemm_cuda>();
+    if (projection->prepare(*layer, opt))
+    {
+        error = "cannot load tiled projection " + source.name;
+        return false;
+    }
+    owner = std::move(layer);
+    return true;
 }
 
 bool register_streamed_gemm(ncnn::Net& net, ModelReader& reader)
