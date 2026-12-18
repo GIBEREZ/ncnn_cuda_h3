@@ -34,7 +34,12 @@ public:
     bool run_dit(std::string& error, Component component, const std::vector<ModelInput>& inputs,
         std::vector<ncnn::Mat>& outputs);
     void release();
-    void set_lora(const Lora* lora) { lora_ = lora; }
+    void set_lora(const Lora* lora)
+    {
+        if (lora_ != lora)
+            release();
+        lora_ = lora;
+    }
     const Lora* lora() const { return lora_; }
     void set_memory_plan(MemoryPlan plan);
 

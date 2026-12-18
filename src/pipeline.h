@@ -6,6 +6,7 @@
 #include "runtime.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,27 @@ struct GenerateRequest
     int reference_short_edge = 2048;
     int reference_video_short_edge = 768;
     uint64_t seed = 42;
+};
+
+struct BatchJob
+{
+    RuntimeConfig config;
+    GenerateRequest request;
+};
+
+// Requests on one CUDA device run serially. A batch shares the loaded
+// components across its shots, while each shot has its own seed and muxer.
+class InferenceSession
+{
+public:
+    InferenceSession();
+    ~InferenceSession();
+    bool run(std::string& error, const std::vector<BatchJob>& jobs);
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 bool generate(std::string& error, const RuntimeConfig& config, const GenerateRequest& request);

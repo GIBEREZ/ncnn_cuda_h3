@@ -14,6 +14,14 @@
 namespace h3
 {
 class Lora;
+// Stream retains the original budget-based paging policy for A/B tests.
+enum class DitResidency
+{
+    Auto,
+    Required,
+    Stream
+};
+
 enum class Component
 {
     Vision,
@@ -46,6 +54,7 @@ struct StageMemory
     uint64_t adapter_scratch = 0;
     // A nonzero entry is the length of an independently row-tiled region.
     std::vector<unsigned char> tile_lengths;
+    bool deferred_adaln = false;
     int ffn_rows = 0;
     uint64_t live_peak = 0, ffn_peak = 0, adaln_peak = 0, quant_scratch = 0;
     std::string peak_layer;
@@ -56,6 +65,7 @@ struct MemoryPlan
     std::array<StageMemory, static_cast<size_t>(Component::Count)> stages;
     uint64_t ram_budget = 0;
     uint64_t vram_budget = 0;
+    DitResidency dit_residency = DitResidency::Auto;
     bool feasible = true;
     std::string failure;
 };
@@ -86,6 +96,7 @@ struct MemoryWorkload
     std::vector<int> modulation_step_rows;
     bool prepare_modulations = false;
     bool pi_modulations = false;
+    bool cached_text = false;
     bool ref2va = false;
     bool lossless = false;
     std::vector<MemoryReference> references;
@@ -94,6 +105,7 @@ struct MemoryWorkload
 const char* model_path(Component component);
 bool model_bf16(Component component);
 MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
-    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate);
+    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
+    DitResidency residency = DitResidency::Auto, uint64_t reused_vram = 0);
 void print_memory_plan(const MemoryPlan& plan, bool estimate);
 }

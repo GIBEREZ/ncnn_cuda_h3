@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <climits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace h3
 {
@@ -103,8 +104,8 @@ public:
 }
 
 DitMemoryUsage estimate_dit_memory(std::string& error, const MemoryGraph& graph,
-    const std::vector<unsigned char>& tile_lengths, uint64_t rows, uint64_t text_rows, int ffn_rows,
-    bool w4a8, uint64_t audio_rows)
+    const std::vector<unsigned char>& tile_lengths, uint64_t rows, uint64_t text_rows, int ffn_rows, bool w4a8,
+    uint64_t audio_rows, bool deferred_adaln)
 {
     DitMemoryUsage result;
     if (rows > INT_MAX || !text_rows || text_rows >= rows || audio_rows >= rows - text_rows
@@ -115,6 +116,8 @@ DitMemoryUsage estimate_dit_memory(std::string& error, const MemoryGraph& graph,
     }
     const Layout layout{rows, text_rows, rows - text_rows - audio_rows, audio_rows ? audio_rows : rows - text_rows};
     LiveTensors live;
+    std::unordered_set<std::string> pending;
+    uint64_t pending_bytes = 0;
     // The executor uploads inputs before visiting layers in file order.
     for (const auto& node : graph.nodes)
     {
@@ -138,6 +141,21 @@ DitMemoryUsage estimate_dit_memory(std::string& error, const MemoryGraph& graph,
         const auto& last = graph.nodes[index + length - 1];
         index += length;
         if (node.type == "Input") continue;
+        bool modulation = false;
+        if (!pending.empty())
+        {
+            for (const auto& name : node.inputs)
+            {
+                if (!pending.erase(name))
+                    continue;
+                modulation = true;
+                if (!live.allocate(name, { rows, kDiTWidth }))
+                {
+                    error = "invalid deferred AdaLN tensor at " + node.name;
+                    return {};
+                }
+            }
+        }
         if (node.inputs.empty() || last.outputs.empty()
             || std::any_of(node.inputs.begin(), node.inputs.end(), [&](const std::string& s) { return !live.blobs.count(s); }))
         {
@@ -164,8 +182,25 @@ DitMemoryUsage estimate_dit_memory(std::string& error, const MemoryGraph& graph,
                 error = "invalid DiT modulation width at " + node.name;
                 return {};
             }
-            scratch = Tensor{tile, expanded}.bytes() * (tile < x.rows ? 2 : 1);
-            for (const auto& name : last.outputs) emit(name, {x.rows, kDiTWidth});
+            if (deferred_adaln)
+            {
+                // Slice the small table and bias first. Keep the entire split
+                // and the selector in the bound until the last consumer.
+                if (!pending.empty() || x.rows != rows)
+                {
+                    error = "overlapping or inconsistent AdaLN regions at " + node.name;
+                    return {};
+                }
+                pending_bytes
+                    = x.bytes() + live.blobs.at(node.inputs[1])->bytes() + live.blobs.at(node.inputs[2])->bytes();
+                pending.insert(last.outputs.begin(), last.outputs.end());
+            }
+            else
+            {
+                scratch = Tensor { tile, expanded }.bytes() * (tile < x.rows ? 2 : 1);
+                for (const auto& name : last.outputs)
+                    emit(name, { x.rows, kDiTWidth });
+            }
         }
         else if (length == 5)
         {
@@ -246,7 +281,9 @@ DitMemoryUsage estimate_dit_memory(std::string& error, const MemoryGraph& graph,
 
         if (!error.empty()) return {};
         // Output is allocated before the last use of each input completes.
-        const uint64_t required = live.bytes + scratch;
+        const uint64_t required = live.bytes + scratch + pending_bytes;
+        if (pending.empty())
+            pending_bytes = 0;
         if (required > result.peak)
         {
             result.peak = required;
@@ -254,7 +291,8 @@ DitMemoryUsage estimate_dit_memory(std::string& error, const MemoryGraph& graph,
         }
         result.scratch = std::max(result.scratch, scratch);
         result.quant_scratch = std::max(result.quant_scratch, quant);
-        if (length == 2) result.adaln_peak = std::max(result.adaln_peak, required);
+        if (length == 2 || modulation)
+            result.adaln_peak = std::max(result.adaln_peak, required);
         if (length == 5) result.ffn_peak = std::max(result.ffn_peak, required);
         for (const auto& name : node.inputs) live.consume(name);
     }

@@ -26,11 +26,13 @@ set_target_properties(h3_media PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
 target_link_libraries(h3_media PUBLIC h3_backend h3_codecs)
 
 add_executable(ncnn_cuda_h3
-    main.cpp pipeline.cpp
+    main.cpp job_stream.cpp pipeline.cpp
+    "${PROJECT_SOURCE_DIR}/ncnn-cuda/tools/pnnx/src/json.cpp"
     reference_input.cpp text_encoder.cpp
     tokenizer.cpp vision.cpp
     condition_tables.cpp modulation_builder.cpp transformer.cpp
     image_io.cpp audio_vae.cpp vae.cpp)
+target_include_directories(ncnn_cuda_h3 PRIVATE "${PROJECT_SOURCE_DIR}/ncnn-cuda/tools")
 target_link_libraries(ncnn_cuda_h3 PRIVATE h3_media)
 if(MSVC)
     # Deep unrolled diffusion graphs use recursive traversal in ncnn.

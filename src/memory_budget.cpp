@@ -48,7 +48,7 @@ void place_weights(StageMemory& stage, const WeightSpans& spans, const std::vect
 
 bool select_dit_plan(std::string& error, StageMemory& stage, const MemoryGraph& graph,
     const std::vector<TokenLayout>& layouts, const WeightSpans& spans, const std::vector<Candidate>& candidates,
-    uint64_t budget, bool w4a8)
+    uint64_t budget, bool w4a8, DitResidency residency)
 {
     uint64_t max_rows = 0;
     for (const auto& layout : layouts) max_rows = std::max(max_rows, layout.rows);
@@ -68,29 +68,51 @@ bool select_dit_plan(std::string& error, StageMemory& stage, const MemoryGraph& 
         // if two candidates have the same residency.
         return std::make_tuple(need > budget ? need - budget : 0, s.stream_bytes, -s.ffn_rows);
     };
-    for (int cap : caps)
+    // Try to keep every projection on the GPU before considering paging.
+    // The six full AdaLN outputs would overlap with attention. Producing them
+    // on demand lets the peak fall without reducing the CUDA safety reserve.
+    // Legacy streaming is left intact when the model still cannot fit.
+    const auto search = [&](bool deferred)
     {
-        if (uint64_t(cap) > max_rows) continue;
-        auto trial = stage;
-        trial.ffn_rows = cap;
-        for (const auto& layout : layouts)
+        for (int cap : caps)
         {
-            const auto usage = estimate_dit_memory(error, graph, stage.tile_lengths, layout.rows,
-                layout.text, cap, w4a8, layout.audio);
-            if (!error.empty()) return false;
-            if (usage.peak > trial.live_peak)
+            if (uint64_t(cap) > max_rows)
+                continue;
+            auto trial = stage;
+            trial.ffn_rows = cap;
+            trial.deferred_adaln = deferred;
+            for (const auto& layout : layouts)
             {
-                trial.live_peak = usage.peak;
-                trial.peak_layer = usage.peak_layer;
+                const auto usage = estimate_dit_memory(
+                    error, graph, stage.tile_lengths, layout.rows, layout.text, cap, w4a8, layout.audio, deferred);
+                if (!error.empty())
+                    return false;
+                if (usage.peak > trial.live_peak)
+                {
+                    trial.live_peak = usage.peak;
+                    trial.peak_layer = usage.peak_layer;
+                }
+                trial.ffn_peak = std::max(trial.ffn_peak, usage.ffn_peak);
+                trial.adaln_peak = std::max(trial.adaln_peak, usage.adaln_peak);
+                trial.quant_scratch = std::max(trial.quant_scratch, usage.quant_scratch);
             }
-            trial.ffn_peak = std::max(trial.ffn_peak, usage.ffn_peak);
-            trial.adaln_peak = std::max(trial.adaln_peak, usage.adaln_peak);
-            trial.quant_scratch = std::max(trial.quant_scratch, usage.quant_scratch);
+            trial.workspace = cuda_reserve + trial.live_peak + trial.adapter_scratch;
+            if (!deferred)
+                place_weights(trial, spans, candidates, budget);
+            if (!best.ffn_rows || rank(trial) < rank(best))
+                best = std::move(trial);
+            if (best.streamed.empty() && best.workspace + best.resident <= budget)
+                break;
         }
-        trial.workspace = cuda_reserve + trial.live_peak + trial.adapter_scratch;
-        place_weights(trial, spans, candidates, budget);
-        if (!best.ffn_rows || rank(trial) < rank(best)) best = std::move(trial);
-        if (best.streamed.empty() && best.workspace + best.resident <= budget) break;
+        return true;
+    };
+    if (residency != DitResidency::Stream && !search(true))
+        return false;
+    if (residency != DitResidency::Required && (!best.ffn_rows || best.workspace + best.resident > budget))
+    {
+        best = {};
+        if (!search(false))
+            return false;
     }
     stage = std::move(best);
     return true;
@@ -100,14 +122,20 @@ bool select_dit_plan(std::string& error, StageMemory& stage, const MemoryGraph& 
 // DiT replays blob lifetimes. Other stages retain their component-specific
 // estimates. All stages include a reserve for CUDA handles and allocator slack.
 MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
-    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate)
+    const std::vector<MemoryWorkload>& workloads, uint64_t ram_budget, uint64_t vram_budget, bool estimate,
+    DitResidency residency, uint64_t reused_vram)
 {
     MemoryPlan plan;
+    plan.dit_residency = residency;
     const auto mem = query_memory(error, device);
     if (!error.empty()) return {};
     const uint64_t free_ram = mem.ram_available + mem.process_resident;
     plan.ram_budget = ram_budget ? (estimate ? ram_budget : std::min(ram_budget, free_ram)) : free_ram;
-    plan.vram_budget = vram_budget ? (estimate ? vram_budget : std::min(vram_budget, mem.vram_available)) : mem.vram_available;
+    // A previously loaded, reusable DiT is already excluded by cudaMemGetInfo.
+    // Charge its bytes once in the plan. The session controls coexistence with
+    // other stages and releases the cached net when the combined peak cannot fit.
+    const uint64_t free_vram = mem.vram_available + reused_vram;
+    plan.vram_budget = vram_budget ? (estimate ? vram_budget : std::min(vram_budget, free_vram)) : free_vram;
 
     const char* mode = std::getenv("NCNN_CUDA_GEMM_W4A8");
     const bool w4a8 = mode && std::strcmp(mode, "1") == 0;
@@ -154,14 +182,23 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
         }
         if (w.max_vision_patches)
             use(Component::Vision, uint64_t(w.max_vision_patches) * 160 * 1024, w.resized_vision_bytes, w.max_vision_patches);
-        use(Component::Text, text * 256 * 1024 + text * text * 4, text * 5120 * 20 + text * text * 4, text);
+        if (!w.cached_text)
+            use(Component::Text, text * 256 * 1024 + text * text * 4, text * 5120 * 20 + text * text * 4, text);
         rows += audio;
         const auto dit = w.ref2va ? Component::ReferenceTransformerCore : Component::TransformerCore;
-        layouts[size_t(dit)].push_back({ rows, text, audio });
+        auto& shapes = layouts[size_t(dit)];
+        if (std::none_of(shapes.begin(), shapes.end(),
+                [&](const TokenLayout& s) { return s.rows == rows && s.text == text && s.audio == audio; }))
+            shapes.push_back({ rows, text, audio });
         use(dit, 0, 0, rows);
         use(Component::AudioDecoder, uint64_t(w.audio_frames) * 2 * kMiB, 0, w.audio_frames);
         use(Component::VideoDecoder, 1024 * kMiB, pixels * 28 * 3 * 4 * 4);
-        retained += text * 5120 * 4 + rows * 96 * 4;
+        // Vision produces four FP32 tensors at one quarter of the patch
+        // count. Text conditioning replaces them one clip at a time.
+        const auto features = uint64_t(w.vision_patches) / 4 * 4 * 5120 * sizeof(float);
+        const auto waveform = uint64_t(w.audio_frames) * 2 * kAudioHop * sizeof(float);
+        retained += std::max<uint64_t>(features, text * 5120 * sizeof(float))
+            + rows * 4 * kVideoLatentChannels * sizeof(float) + waveform;
     }
 
     for (size_t i = 0; i < plan.stages.size(); ++i)
@@ -173,7 +210,8 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
         auto graph = read_memory_graph(error, path + ".ncnn.param");
         if (!graph) return {};
         WeightSpans spans;
-        inspect_weight_storage(error, path + ".ncnn.bin", *graph, &spans);
+        const auto bin = path + ".ncnn.bin";
+        inspect_weight_storage(error, lora ? lora->weight_path(component, bin) : bin, *graph, &spans);
         if (!error.empty()) return {};
         const bool dit = !layouts[i].empty();
         if (dit)
@@ -256,8 +294,17 @@ MemoryPlan plan_memory(std::string& error, const std::string& model, int device,
         });
         if (dit)
         {
-            if (!select_dit_plan(error, stage, *graph, layouts[i], spans, candidates, plan.vram_budget, w4a8))
+            if (!select_dit_plan(
+                    error, stage, *graph, layouts[i], spans, candidates, plan.vram_budget, w4a8, residency))
                 return {};
+            if (residency == DitResidency::Required && stage.resident + stage.workspace > plan.vram_budget)
+            {
+                plan.feasible = false;
+                plan.failure = "full DiT residency requires "
+                    + std::to_string((stage.resident + stage.workspace + kMiB - 1) / kMiB) + " MiB VRAM, budget "
+                    + std::to_string(plan.vram_budget / kMiB)
+                    + " MiB; use auto residency or reduce dimensions or frames";
+            }
         }
         else
             place_weights(stage, spans, candidates, plan.vram_budget);
@@ -289,10 +336,21 @@ void print_memory_plan(const MemoryPlan& plan, bool)
             std::fprintf(stderr, "    INT4 LoRA: %llu MiB resident BF16 factors, %llu MiB scratch\n",
                 mib(s.adapter_bytes), mib(s.adapter_scratch));
         if (s.ffn_rows)
-            std::fprintf(stderr, "    DiT rows per tile: AdaLN %d, FFN %d; live peak %llu MiB at %s "
+        {
+            const auto policy = plan.dit_residency == DitResidency::Required ? "required"
+                : plan.dit_residency == DitResidency::Auto                   ? "auto"
+                                                                             : "stream";
+            const auto placement = s.resident + s.workspace + s.largest_layer > plan.vram_budget ? "over budget"
+                : s.streamed.empty()                                                             ? "full"
+                                                                                                 : "paged";
+            std::fprintf(stderr, "    DiT residency: %s (%s), total weights %llu MiB\n", placement, policy,
+                mib(s.resident + s.stream_bytes));
+            std::fprintf(stderr,
+                "    DiT rows per tile: AdaLN %s, FFN %d; live peak %llu MiB at %s "
                 "(AdaLN %llu, FFN %llu, max quant scratch %llu included), reserve %llu MiB\n",
-                kAdaLNTileRows, s.ffn_rows, mib(s.live_peak), s.peak_layer.c_str(), mib(s.adaln_peak),
-                mib(s.ffn_peak), mib(s.quant_scratch), mib(cuda_reserve));
+                s.deferred_adaln ? "on-demand" : std::to_string(kAdaLNTileRows).c_str(), s.ffn_rows, mib(s.live_peak),
+                s.peak_layer.c_str(), mib(s.adaln_peak), mib(s.ffn_peak), mib(s.quant_scratch), mib(cuda_reserve));
+        }
     }
 }
 }

@@ -195,7 +195,7 @@ uint64_t available_ram(std::string& error)
     }
 }
 }
-static uint64_t process_resident_memory()
+uint64_t process_resident_memory()
 {
 #if defined(__linux__)
     return linux_process_memory().first;
@@ -203,21 +203,6 @@ static uint64_t process_resident_memory()
     std::string error;
     return query_memory(error, -1).process_resident;
 #endif
-}
-uint64_t process_peak_ram()
-{
-#if defined(__linux__)
-    std::ifstream file("/proc/self/status");
-    std::string line;
-    while (std::getline(file, line))
-        if (line.compare(0, 6, "VmHWM:") == 0)
-        {
-            uint64_t kib = 0;
-            std::istringstream(line.substr(6)) >> kib;
-            return kib * 1024;
-        }
-#endif
-    return process_resident_memory();
 }
 bool check_ram_headroom(std::string& error, uint64_t budget, uint64_t bytes, const char* stage)
 {

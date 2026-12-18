@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "pipeline.h"
+#include "cli.h"
 #include "filesystem_utils.h"
+#include "pipeline.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <limits>
-#include <string_view>
+#include <utility>
 
 namespace
 {
 void print_usage()
 {
     std::fprintf(stderr,
-        "Usage: ncnn_cuda_h3 [options]\n\n"
+        "Usage: ncnn_cuda_h3 [options]\n"
+        "       ncnn_cuda_h3 --serve [shared options]\n"
+        "       ncnn_cuda_h3 --batch FILE [shared options]\n\n"
         "  -h                 show this help\n"
         "  -p TEXT            prompt (one for the video or one per FL2VA segment)\n"
         "  -o PATH            lossy .webm or lossless .mkv (default: output.webm)\n"
@@ -33,12 +36,20 @@ void print_usage()
         "  --reference-short-edge N          ref2va image short edge (default: 2048)\n"
         "  --reference-video-short-edge N    ref2va video short edge (default: 768)\n"
         "  --lora PATH                       H3 LoRA .safetensors file (repeat to combine)\n"
-        "  --accelerate N                    2/4 pi-H3 or 6 Turbo V4 DiT forwards, using ../adapters next to the model\n"
+        "  --accelerate N                    2/4 pi-H3 or 6 Turbo V4 DiT forwards, using ../adapters next to the "
+        "model\n"
         "  --lora-scale VALUE                adapter strengths in --lora order (default: 1)\n"
+        "  --export-lora DIR                 export fused DiT weights for --accelerate or --lora, then exit\n"
+        "  --lora-base DIR                   original BF16 model for INT4 export (default: sibling h3)\n"
+        "  --fused-lora DIR                  use exported weights with the same adapter and scale\n"
         "  --bake-modulations TYPE           build a bank only: none, video, audio, both\n"
+        "  --dit-residency MODE              auto (default), required or stream\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 CUDA memory budget (0=auto, default)\n"
-        "  --estimate-memory                 calculate the memory plan without running inference\n");
+        "  --estimate-memory                 calculate the memory plan without running inference\n"
+        "  --batch FILE                      run a UTF-8 JSONL file of CLI string arrays as one batch\n"
+        "  --serve                           read one CLI array, batch of arrays, reset or quit per line\n"
+        "  Each job must set -o, e.g. [\"-p\",\"A red teapot\",\"-o\",\"tea.webm\"].\n");
 }
 
 template <class T> T number(std::string& error, std::string_view value, std::string_view name)
@@ -49,8 +60,10 @@ template <class T> T number(std::string& error, std::string_view value, std::str
         error = "invalid value for " + std::string(name);
     return result;
 }
+}
 
-bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config, h3::GenerateRequest& request)
+bool h3::cli::parse_arguments(
+    std::string& error, const Arguments& args, RuntimeConfig& config, GenerateRequest& request)
 {
     const auto fail = [&](std::string message) {
         error = std::move(message);
@@ -61,17 +74,17 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
     std::vector<int> frame_counts;
     std::vector<float> lora_scales;
     int accelerate = 0;
-    for (int i = 1; i < argc; i++)
+    for (size_t i = 0; i < args.size(); i++)
     {
-        const std::string_view option = argv[i];
+        const auto option = args[i];
         if (option == "--estimate-memory")
         {
             config.estimate_memory = true;
             continue;
         }
-        if (i + 1 == argc)
+        if (i + 1 == args.size())
             return fail("missing value for " + std::string(option));
-        const std::string_view value = argv[++i];
+        const auto value = args[++i];
         if (option == "--workflow" || option == "-t")
             workflow = value;
         else if (option == "--image" || option == "-i")
@@ -149,6 +162,29 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
                 return fail("invalid --lora-scale value");
             lora_scales.push_back(scale);
         }
+        else if (option == "--lora-base")
+        {
+            if (value.empty() || !config.lora_base.empty())
+                return fail("specify --lora-base DIR once with --export-lora");
+            config.lora_base = value;
+        }
+        else if (option == "--export-lora" || option == "--fused-lora")
+        {
+            if (value.empty() || !config.export_lora.empty() || !config.fused_lora.empty())
+                return fail("specify only one --export-lora DIR or --fused-lora DIR");
+            (option == "--export-lora" ? config.export_lora : config.fused_lora) = value;
+        }
+        else if (option == "--dit-residency")
+        {
+            if (value == "auto")
+                config.dit_residency = h3::DitResidency::Auto;
+            else if (value == "required")
+                config.dit_residency = h3::DitResidency::Required;
+            else if (value == "stream")
+                config.dit_residency = h3::DitResidency::Stream;
+            else
+                return fail("--dit-residency expects auto, required or stream");
+        }
         else if (option == "--bake-modulations")
         {
             if (value == "none")
@@ -181,6 +217,16 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
             return false;
     }
 
+    const bool exporting = !config.export_lora.empty();
+    if (!config.lora_base.empty() && !exporting)
+        return fail("--lora-base requires --export-lora");
+    const bool needs_media = !exporting && config.bake_modulations < 0;
+    if ((exporting || !config.fused_lora.empty()) && !accelerate && request.loras.empty())
+        return fail("--export-lora and --fused-lora require --accelerate or --lora");
+    if (exporting && (config.estimate_memory || config.bake_modulations >= 0))
+        return fail("--export-lora cannot be combined with --estimate-memory or --bake-modulations");
+    if (exporting && (!request.references.empty() || !request.last_image.empty()))
+        return fail("--export-lora takes a workflow without media inputs");
     if (workflow == "fl2va")
     {
         request.workflow = h3::Workflow::KeyframesToVideo;
@@ -190,7 +236,7 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         });
         if (audios > 1 || references.size() != images.size() + audios)
             return fail("fl2va accepts keyframes and one --reference-audio");
-        if (images.empty() && request.last_image.empty() && audios == 0 && config.bake_modulations < 0)
+        if (images.empty() && request.last_image.empty() && audios == 0 && needs_media)
             return fail("fl2va requires -i, --last-image or --reference-audio");
         if (!images.empty())
         {
@@ -218,7 +264,7 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
     else if (workflow == "ref2va")
     {
         request.workflow = h3::Workflow::ReferenceToVideo;
-        if (!request.last_image.empty() || (request.references.empty() && config.bake_modulations < 0))
+        if (!request.last_image.empty() || (request.references.empty() && needs_media))
             return fail("ref2va requires at least one image, video or audio reference");
         int images = 0, videos = 0, audios = 0;
         for (const auto& reference : request.references)
@@ -256,8 +302,10 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
 
     if (request.segments.empty() && (prompts.size() > 1 || frame_counts.size() > 1))
         return fail("repeat -p and -f only for FL2VA with intermediate keyframes");
-    if ((config.bake_modulations < 0 && prompts.empty()) || config.model.empty() || request.output.empty())
-        return fail("prompt, model directory and output path must be nonempty");
+    if ((needs_media && prompts.empty()) || config.model.empty())
+        return fail("prompt and model directory must be nonempty");
+    if (request.output.empty())
+        return fail("each job requires a nonempty -o output path");
     for (const auto& prompt : prompts)
         if (prompt.find_first_not_of(" \t\r\n") == std::string::npos)
             return fail("prompt must be nonempty");
@@ -280,7 +328,6 @@ bool parse(std::string& error, int argc, char** argv, h3::RuntimeConfig& config,
         return fail("modulation baking takes a workflow and condition type without media inputs");
     return true;
 }
-}
 
 int main(int argc, char** argv)
 {
@@ -289,15 +336,61 @@ int main(int argc, char** argv)
         print_usage();
         return argc == 1 ? 1 : 0;
     }
+    // Separate top-level switches without interpreting prompt text as a mode.
+    h3::cli::Arguments args;
+    bool serve = false, output = false;
+    std::string batch_file;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string_view option = argv[i];
+        if (option == "--serve" || option == "--batch")
+        {
+            if (serve || !batch_file.empty())
+            {
+                std::fprintf(stderr, "specify only one --serve or --batch FILE\n");
+                return 1;
+            }
+            if (option == "--serve")
+                serve = true;
+            else if (++i == argc || (batch_file = argv[i]).empty())
+            {
+                std::fprintf(stderr, "--batch expects a JSONL file\n");
+                return 1;
+            }
+            continue;
+        }
+        output |= option == "-o" || option == "--output";
+        args.push_back(option);
+        if (option == "--estimate-memory")
+            continue;
+        if (++i == argc)
+        {
+            std::fprintf(stderr, "missing value for %s\n", argv[i - 1]);
+            return 1;
+        }
+        args.emplace_back(argv[i]);
+    }
+    if (serve || !batch_file.empty())
+    {
+        if (output)
+        {
+            std::fprintf(stderr, "specify -o separately in each JSON job\n");
+            return 1;
+        }
+        return h3::cli::run_jobs(args, batch_file);
+    }
+
     h3::RuntimeConfig config;
     h3::GenerateRequest request;
     std::string error;
-    if (!parse(error, argc, argv, config, request) || !h3::generate(error, config, request))
+    if (!h3::cli::parse_arguments(error, args, config, request) || !h3::generate(error, config, request))
     {
         std::fprintf(stderr, "%s\n", error.empty() ? "generation failed" : error.c_str());
         return 1;
     }
-    if (config.bake_modulations < 0 && !config.estimate_memory)
+    if (!config.export_lora.empty())
+        std::printf("%s\n", config.export_lora.c_str());
+    else if (config.bake_modulations < 0 && !config.estimate_memory)
         std::printf("%s\n", request.output.c_str());
     return 0;
 }

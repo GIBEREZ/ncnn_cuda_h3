@@ -24,6 +24,11 @@ public:
     ~Lora();
 
     bool configure(std::string& error, const std::string& model, bool reference);
+    // Call after configure. The export contains the DiT core only. The adapter
+    // remains the source for the scheduler and the independent modulation bank.
+    bool export_core(std::string& error, const std::string& directory, const std::string& base_directory = {}) const;
+    bool use_exported_core(std::string& error, const std::string& directory);
+    std::string weight_path(Component component, const std::string& original_bin_path) const;
     int default_steps() const;
     bool simple_schedule() const;
     int pi_steps() const;

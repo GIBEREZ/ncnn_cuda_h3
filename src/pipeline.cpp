@@ -18,8 +18,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
+#include <set>
 
 namespace h3
 {
@@ -98,12 +100,29 @@ bool encode_vision(std::string& error, H3ModelSet& models, std::vector<Clip>& cl
     return true;
 }
 
-bool encode_text(std::string& error, H3ModelSet& models, std::vector<Clip>& clips)
+// Cache one plain-text conditioning result. Image embeddings cannot be keyed
+// by their placeholder IDs, and must never enter this cache.
+struct TextCache
+{
+    std::vector<int> ids;
+    ncnn::Mat value;
+};
+
+bool encode_text(std::string& error, H3ModelSet& models, std::vector<Clip>& clips, TextCache& cache)
 {
     TextEncoder encoder(models);
     for (auto& clip : clips)
     {
         const auto& ids = clip.prompt.ids;
+        const bool plain = clip.vision.empty() && clip.conditions.empty();
+        if (clip.workload.cached_text || (plain && !cache.value.empty() && cache.ids == ids))
+        {
+            if (!clip.workload.cached_text)
+                clip.text = cache.value;
+            clip.prompt.ids = {};
+            std::fprintf(stderr, "Reusing text conditioning (%d tokens)\n", clip.text.h);
+            continue;
+        }
         ncnn::Mat input((int)ids.size());
         if (input.empty())
         {
@@ -115,6 +134,8 @@ bool encode_text(std::string& error, H3ModelSet& models, std::vector<Clip>& clip
         clip.text = encoder.encode(error, input, clip.vision, clip.grids);
         if (clip.text.empty())
             return false;
+        if (plain && clip.text.total() * clip.text.elemsize <= 16 * kMiB)
+            cache = { ids, clip.text };
         clip.vision = {};
         clip.grids.release();
         clip.prompt.ids = {};
@@ -299,11 +320,113 @@ bool sample_clip(std::string& error, H3ModelSet& models, Component component, Mo
     }
     return true;
 }
+
+constexpr float default_video_shift = 12.f, audio_shift = 3.f;
+
+struct Output
+{
+    size_t first, count;
+    int width, height, frames;
+};
+
+bool same_adapters(const std::vector<LoraInput>& a, const std::vector<LoraInput>& b)
+{
+    return a.size() == b.size()
+        && std::equal(a.begin(), a.end(), b.begin(),
+            [](const LoraInput& x, const LoraInput& y) { return x.path == y.path && x.strength == y.strength; });
 }
 
-bool generate(std::string& error, const RuntimeConfig& config, const GenerateRequest& request)
+bool validate_batch(std::string& error, const std::vector<BatchJob>& jobs)
 {
-    const auto start = Clock::now();
+    if (jobs.empty())
+    {
+        error = "empty inference batch";
+        return false;
+    }
+    if (jobs.size() == 1)
+        return true;
+    const auto& config = jobs.front().config;
+    const auto& request = jobs.front().request;
+    std::set<std::filesystem::path> outputs;
+    for (const auto& job : jobs)
+    {
+        const auto& c = job.config;
+        const auto& r = job.request;
+        if (config.model != c.model || config.gpu != c.gpu || config.ram_budget != c.ram_budget
+            || config.vram_budget != c.vram_budget || config.dit_residency != c.dit_residency
+            || config.estimate_memory != c.estimate_memory || config.fused_lora != c.fused_lora
+            || !c.export_lora.empty() || c.bake_modulations >= 0 || !same_adapters(request.loras, r.loras)
+            || request.steps != r.steps || request.steps_explicit != r.steps_explicit
+            || (request.workflow == Workflow::ReferenceToVideo) != (r.workflow == Workflow::ReferenceToVideo))
+        {
+            error = "batch jobs must share model, device, budgets, DiT family, residency, adapters and schedule";
+            return false;
+        }
+        std::error_code ec;
+        auto path = std::filesystem::absolute(r.output, ec).lexically_normal();
+        if (ec)
+        {
+            error = "cannot resolve output path " + r.output + ": " + ec.message();
+            return false;
+        }
+        // A writable directory need not allow opening a directory handle
+        // (e.g. restricted Windows accounts). Always check lexical aliases.
+        const auto parent = std::filesystem::canonical(path.parent_path(), ec);
+        if (!ec)
+            path = parent / path.filename();
+#ifdef _WIN32
+        auto native = path.native();
+        std::transform(native.begin(), native.end(), native.begin(),
+            [](wchar_t ch) { return ch >= L'A' && ch <= L'Z' ? wchar_t(ch + 32) : ch; });
+        path = native;
+#endif
+        if (!outputs.insert(path).second)
+        {
+            error = "duplicate output path in batch: " + r.output;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool write_output(
+    std::string& error, H3ModelSet& models, const Output& output, const std::string& path, std::vector<Clip>& clips)
+{
+    MediaWriter muxer;
+    if (!video_ok(muxer.open(path, output.width, output.height, output.frames), error))
+        return false;
+    for (size_t i = 0; i < output.count; i++)
+    {
+        auto& clip = clips[output.first + i];
+        if (!video_ok(muxer.append_audio(clip.waveform, clip.workload.frames), error))
+            return false;
+        clip.waveform = {};
+        bool skip_first = i != 0;
+        if (!decode_video(error, models, clip.video,
+                [&](std::string& frame_error, const ncnn::Mat& frame)
+                {
+                    if (skip_first)
+                    {
+                        skip_first = false;
+                        return true;
+                    }
+                    return video_ok(muxer.write_video(frame), frame_error);
+                }))
+            return false;
+        clip.video.release();
+    }
+    return video_ok(muxer.finish(), error);
+}
+
+bool prepare_job(std::string& error, const BatchJob& job, H3ModelSet& models, const MemorySnapshot& memory, int steps,
+    int pi_steps, float video_shift, const std::vector<float>& video_sigmas, const std::vector<float>& audio_sigmas,
+    std::array<Bank, 4>& banks, std::vector<Clip>& clips, std::vector<Output>& outputs)
+{
+    const auto& config = job.config;
+    const auto& request = job.request;
+    const auto* lora = models.lora();
+    const int device = models.device();
+    const bool reference = request.workflow == Workflow::ReferenceToVideo;
     const bool bake_only = config.bake_modulations >= 0;
     const auto output_format = video_output_format(request.output);
     if (!bake_only && output_format == VideoFormat::Unknown)
@@ -311,7 +434,8 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
 
     const bool joined = !request.segments.empty();
     const size_t count = joined ? request.segments.size() : 1;
-    std::vector<Clip> clips(count);
+    const size_t first = clips.size();
+    clips.resize(first + count);
     int64_t total_frames = 1;
     for (size_t i = 0; i < count; i++)
     {
@@ -319,7 +443,7 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
         const int frames = bake_only ? 0 : aligned_frames(error, requested);
         if (!bake_only && !frames)
             return false;
-        clips[i].workload.frames = frames;
+        clips[first + i].workload.frames = frames;
         total_frames += frames - 1;
         if (total_frames > std::numeric_limits<int>::max())
         {
@@ -327,47 +451,6 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
             return false;
         }
     }
-    constexpr float default_video_shift = 12.f;
-    float video_shift = default_video_shift;
-    constexpr float audio_shift = 3.f;
-    const bool reference = request.workflow == Workflow::ReferenceToVideo;
-    std::unique_ptr<Lora> lora;
-    int steps = request.steps;
-    int pi_steps = 0;
-    if (!request.loras.empty())
-    {
-        lora = std::make_unique<Lora>(error, request.loras);
-        if (!error.empty() || !lora->configure(error, config.model, reference))
-            return false;
-        if (!request.steps_explicit && lora->default_steps())
-            steps = lora->default_steps();
-        video_shift = lora->video_shift(video_shift, reference);
-        pi_steps = lora->pi_steps();
-        if (pi_steps < 0)
-        {
-            if (!request.steps_explicit || (steps != 3 && steps != 5))
-            {
-                error = "use the original pi-H3 adapter name or specify -l 3 or -l 5";
-                return false;
-            }
-            pi_steps = steps - 1;
-        }
-    }
-    const auto schedule_for = [&](float shift)
-    {
-        if (pi_steps)
-            return pi_sigma_schedule(steps, shift, pi_steps);
-        if (lora && lora->simple_schedule())
-            return simple_sigma_schedule(steps, shift);
-        return sigma_schedule(steps, shift);
-    };
-    const auto video_sigmas = schedule_for(video_shift);
-    const auto audio_sigmas = schedule_for(audio_shift);
-    H3ModelSet models(error, config.model, config.gpu);
-    if (!error.empty())
-        return false;
-    models.set_lora(lora.get());
-    const int device = models.device();
 
     const char* workflow = "t2va";
     if (request.workflow == Workflow::KeyframesToVideo)
@@ -400,23 +483,18 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
                 : lora->simple_schedule() ? "simple Euler"
                                           : "H3 Euler",
             steps - 1, video_shift, audio_shift);
-    const auto memory = query_memory(error, device);
-    if (!error.empty())
-        return false;
-
-    std::array<Bank, 4> banks;
     int width = request.width, height = request.height;
     std::map<std::string, ncnn::Mat> keyframes;
     GenerateRequest clip_request = request;
     clip_request.segments.clear();
     for (size_t i = 0; i < count; i++)
     {
-        auto& clip = clips[i];
+        auto& clip = clips[first + i];
         auto& workload = clip.workload;
         auto& conditions = clip.conditions;
         auto& prompt = clip.prompt;
         const int frames = workload.frames;
-        workload.lora = lora.get();
+        workload.lora = lora;
         workload.base_ram = memory.process_anonymous;
         workload.ref2va = reference;
         workload.steps = steps;
@@ -491,36 +569,218 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
             workload.modulation_rows = std::max(workload.modulation_rows, (int)times.size());
         }
     }
-    keyframes.clear();
+    outputs.push_back({ first, count, width, height, int(total_frames) });
+    return true;
+}
+}
 
-    const auto preprocessing_peak = process_peak_ram();
+struct InferenceSession::Impl
+{
+    // Model files are immutable for the duration of a session. reset drops
+    // both the cached factors and any networks that hold references to them.
+    std::string model, fused;
+    int gpu = -1;
+    bool reference = false;
+    std::vector<LoraInput> adapters;
+    std::unique_ptr<Lora> lora;
+    TextCache text;
+    std::unique_ptr<H3ModelSet> cached_dit;
+    uint64_t cached_dit_bytes = 0;
+
+    void release_cached_dit()
+    {
+        cached_dit.reset();
+        cached_dit_bytes = 0;
+    }
+
+    bool matches(const BatchJob& job) const
+    {
+        return model == job.config.model && gpu == job.config.gpu && fused == job.config.fused_lora
+            && reference == (job.request.workflow == Workflow::ReferenceToVideo)
+            && same_adapters(adapters, job.request.loras);
+    }
+
+    bool configure(std::string& error, const BatchJob& job)
+    {
+        model = job.config.model;
+        gpu = job.config.gpu;
+        fused = job.config.fused_lora;
+        reference = job.request.workflow == Workflow::ReferenceToVideo;
+        adapters = job.request.loras;
+        if (!adapters.empty())
+        {
+            lora = std::make_unique<Lora>(error, adapters);
+            if (!error.empty() || !lora->configure(error, model, reference))
+                return false;
+            if (!fused.empty() && !lora->use_exported_core(error, fused))
+                return false;
+        }
+        return true;
+    }
+
+    bool execute(std::string& error, const std::vector<BatchJob>& jobs);
+};
+
+InferenceSession::InferenceSession() = default;
+InferenceSession::~InferenceSession() = default;
+
+void InferenceSession::reset()
+{
+    impl_.reset();
+}
+
+bool InferenceSession::run(std::string& error, const std::vector<BatchJob>& jobs)
+{
+    error.clear();
+    if (!validate_batch(error, jobs))
+        return false;
+    const auto& first = jobs.front();
+    if (!impl_ || !impl_->matches(first) || !first.config.export_lora.empty())
+    {
+        reset();
+        auto state = std::make_unique<Impl>();
+        if (!state->configure(error, first))
+            return false;
+        impl_ = std::move(state);
+    }
+    if (!first.config.export_lora.empty())
+    {
+        if (!impl_->lora || !impl_->fused.empty())
+        {
+            error = "export requires an unfused model and a LoRA";
+            return false;
+        }
+        return impl_->lora->export_core(error, first.config.export_lora, first.config.lora_base);
+    }
+    if (impl_->execute(error, jobs))
+        return true;
+    reset();
+    return false;
+}
+
+bool generate(std::string& error, const RuntimeConfig& config, const GenerateRequest& request)
+{
+    InferenceSession session;
+    return session.run(error, { { config, request } });
+}
+
+bool InferenceSession::Impl::execute(std::string& error, const std::vector<BatchJob>& jobs)
+{
+    const auto start = Clock::now();
+    const auto& config = jobs.front().config;
+    const auto& request = jobs.front().request;
+    const bool bake_only = config.bake_modulations >= 0;
+    float video_shift = default_video_shift;
+    int steps = request.steps;
+    int pi_steps = 0;
+    if (lora)
+    {
+        if (!request.steps_explicit && lora->default_steps())
+            steps = lora->default_steps();
+        video_shift = lora->video_shift(video_shift, reference);
+        pi_steps = lora->pi_steps();
+        if (pi_steps < 0)
+        {
+            if (!request.steps_explicit || (steps != 3 && steps != 5))
+            {
+                error = "use the original pi-H3 adapter name or specify -l 3 or -l 5";
+                return false;
+            }
+            pi_steps = steps - 1;
+        }
+    }
+    const auto schedule_for = [&](float shift)
+    {
+        if (pi_steps)
+            return pi_sigma_schedule(steps, shift, pi_steps);
+        if (lora && lora->simple_schedule())
+            return simple_sigma_schedule(steps, shift);
+        return sigma_schedule(steps, shift);
+    };
+    const auto video_sigmas = schedule_for(video_shift);
+    const auto audio_sigmas = schedule_for(audio_shift);
+    H3ModelSet models(error, config.model, config.gpu);
+    if (!error.empty())
+        return false;
+    models.set_lora(lora.get());
+    const int device = models.device();
+
+    const auto memory = query_memory(error, device);
+    if (!error.empty())
+        return false;
+    std::array<Bank, 4> banks;
+    std::vector<Clip> clips;
+    std::vector<Output> outputs;
+    for (const auto& job : jobs)
+    {
+        if (jobs.size() > 1)
+            std::fprintf(stderr, "Batch job %zu/%zu\n", outputs.size() + 1, jobs.size());
+        if (!prepare_job(error, job, models, memory, steps, pi_steps, video_shift, video_sigmas, audio_sigmas, banks,
+                clips, outputs))
+            return false;
+    }
+    // A previous batch's high-water mark must not consume this job's RAM budget.
+    const auto preprocessing_peak = process_resident_memory();
     std::vector<MemoryWorkload> workloads;
     workloads.reserve(clips.size());
     for (auto& clip : clips)
     {
         clip.workload.preprocessing_peak = preprocessing_peak;
+        // Pin hits before planning. An earlier clip in this batch may replace
+        // the session cache before we encode this clip.
+        if (!config.estimate_memory && !text.value.empty() && clip.conditions.empty() && clip.prompt.blocks.empty()
+            && clip.prompt.ids == text.ids)
+        {
+            clip.text = text.value;
+            clip.workload.cached_text = true;
+        }
         workloads.push_back(clip.workload);
     }
-    auto plan = plan_memory(
-        error, config.model, device, workloads, config.ram_budget, config.vram_budget, config.estimate_memory);
+    const auto component = reference ? Component::ReferenceTransformerCore : Component::TransformerCore;
+    if (bake_only || config.estimate_memory)
+        release_cached_dit();
+    auto plan = plan_memory(error, config.model, device, workloads, config.ram_budget, config.vram_budget,
+        config.estimate_memory, config.dit_residency, cached_dit_bytes);
     if (!error.empty())
         return false;
     print_memory_plan(plan, config.estimate_memory);
     if (!plan.feasible)
     {
-        if (!config.estimate_memory || config.ram_budget || config.vram_budget)
+        if (!config.estimate_memory || config.ram_budget || config.vram_budget
+            || config.dit_residency == DitResidency::Required)
         {
             error = plan.failure;
             return false;
         }
         std::fprintf(stderr, "Selected plan exceeds currently available memory. %s\n", plan.failure.c_str());
     }
-    models.set_memory_plan(std::move(plan));
     if (config.estimate_memory)
         return true;
+
+    // Conditioning can evict an old DiT. Once it has finished, only the
+    // decoders need to coexist with the new DiT between requests.
+    const auto& core = plan.stages[size_t(component)];
+    uint64_t conditioning_peak = 0, decoder_peak = 0;
+    for (size_t i = 0; i < plan.stages.size(); ++i)
+    {
+        const auto& stage = plan.stages[i];
+        if (!stage.used || &stage == &core)
+            continue;
+        auto& peak = (i == size_t(Component::VideoDecoder) || i == size_t(Component::AudioDecoder)) ? decoder_peak
+                                                                                                    : conditioning_peak;
+        peak = std::max(peak, stage.resident + stage.workspace + stage.largest_layer);
+    }
+    const bool keep_dit = core.used && core.streamed.empty() && core.resident + decoder_peak <= plan.vram_budget;
+    if (cached_dit
+        && (!keep_dit || cached_dit_bytes != core.resident || cached_dit_bytes + conditioning_peak > plan.vram_budget
+            || conditioning_peak > memory.vram_available))
+    {
+        release_cached_dit();
+    }
+    models.set_memory_plan(plan);
     if (!bake_only)
     {
-        if (!encode_vision(error, models, clips) || !encode_text(error, models, clips)
+        if (!encode_vision(error, models, clips) || !encode_text(error, models, clips, text)
             || !encode_references(error, models, clips))
             return false;
         models.release();
@@ -539,21 +799,54 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
     if (bake_only)
         return true;
 
-    const auto component = reference ? Component::ReferenceTransformerCore : Component::TransformerCore;
+    // Release the modulation producer before allocating or reusing the DiT.
+    models.release();
     const auto load_start = Clock::now();
-    if (!models.prepare(error, component))
+    if (keep_dit)
+    {
+        if (cached_dit)
+            std::fprintf(stderr, "Reusing GPU-resident DiT across requests\n");
+        else
+        {
+            cached_dit = std::make_unique<H3ModelSet>(error, config.model, device);
+            if (!error.empty())
+                return false;
+            cached_dit->set_lora(lora.get());
+        }
+        cached_dit->set_memory_plan(plan);
+        cached_dit_bytes = core.resident;
+    }
+    H3ModelSet& dit = cached_dit ? *cached_dit : models;
+    if (!dit.prepare(error, component))
         return false;
     std::fprintf(stderr, "DiT load %.2f s\n", elapsed_seconds(load_start));
-    for (size_t i = 0; i < count; i++)
+    for (size_t j = 0; j < outputs.size(); ++j)
     {
-        auto& clip = clips[i];
-        if (joined)
-            std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, count);
-        if (!sample_clip(error, models, component, banks[clip.bank].data, video_sigmas, audio_sigmas,
-                request.seed, joined, clip))
-            return false;
+        const auto& item = outputs[j];
+        if (outputs.size() > 1)
+            std::fprintf(stderr, "Batch DiT %zu/%zu\n", j + 1, outputs.size());
+        for (size_t i = 0; i < item.count; ++i)
+        {
+            auto& clip = clips[item.first + i];
+            if (item.count > 1)
+                std::fprintf(stderr, "FL2VA segment %zu/%zu\n", i + 1, item.count);
+            if (!sample_clip(error, dit, component, banks[clip.bank].data, video_sigmas, audio_sigmas,
+                    jobs[j].request.seed, item.count > 1, clip))
+                return false;
+        }
     }
     models.release();
+    if (cached_dit)
+    {
+        const auto available = query_memory(error, device).vram_available;
+        if (!error.empty())
+            return false;
+        if (available < decoder_peak)
+        {
+            release_cached_dit();
+            std::fprintf(stderr, "Released cached DiT for decoder headroom\n");
+        }
+    }
 
     const auto decode_start = Clock::now();
     for (auto& clip : clips)
@@ -564,31 +857,17 @@ bool generate(std::string& error, const RuntimeConfig& config, const GenerateReq
             return false;
     }
 
-    MediaWriter muxer;
-    if (!video_ok(muxer.open(request.output, width, height, (int)total_frames), error))
-        return false;
-    for (size_t i = 0; i < count; i++)
+    for (size_t j = 0; j < outputs.size(); ++j)
     {
-        auto& clip = clips[i];
-        if (!video_ok(muxer.append_audio(clip.waveform, clip.workload.frames), error))
+        if (outputs.size() > 1)
+            std::fprintf(stderr, "Batch decode %zu/%zu\n", j + 1, outputs.size());
+        if (!write_output(error, models, outputs[j], jobs[j].request.output, clips))
             return false;
-        clip.waveform = {};
-        bool skip_first = i != 0;
-        if (!decode_video(error, models, clip.video, [&](std::string& frame_error, const ncnn::Mat& frame)
-                {
-                    if (skip_first)
-                    {
-                        skip_first = false;
-                        return true;
-                    }
-                    return video_ok(muxer.write_video(frame), frame_error);
-                }))
-            return false;
-        clip.video.release();
     }
-    if (!video_ok(muxer.finish(), error))
-        return false;
     std::fprintf(stderr, "VAE and media output %.2f s, total %.2f s\n", elapsed_seconds(decode_start), elapsed_seconds(start));
+    if (outputs.size() > 1)
+        std::fprintf(stderr, "Batch %zu jobs, %zu clips, %.2f s/job\n", outputs.size(), clips.size(),
+            elapsed_seconds(start) / outputs.size());
     return true;
 }
 }

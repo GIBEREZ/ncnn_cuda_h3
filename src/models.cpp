@@ -75,7 +75,13 @@ H3ModelSet::~H3ModelSet() = default;
 
 void H3ModelSet::set_memory_plan(MemoryPlan plan)
 {
-    release();
+    // Fully resident cores hold no pointers into streamed spans. Their weights
+    // are immutable across requests in one session, even when tile sizes change.
+    const auto core = size_t(loaded_);
+    if ((loaded_ != Component::TransformerCore && loaded_ != Component::ReferenceTransformerCore)
+        || !plan.stages[core].used || !memory_plan_.stages[core].streamed.empty() || !plan.stages[core].streamed.empty()
+        || memory_plan_.stages[core].resident != plan.stages[core].resident)
+        release();
     memory_plan_ = std::move(plan);
 }
 
@@ -93,7 +99,9 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     release();
     const std::string base = directory_ + "/" + model_path(component);
     const auto& stage = memory_plan_.stages[size_t(component)];
-    auto reader = std::make_unique<ModelReader>(base + ".ncnn.bin", component, stage, lora_);
+    const auto bin = base + ".ncnn.bin";
+    const auto weights = lora_ ? lora_->weight_path(component, bin) : bin;
+    auto reader = std::make_unique<ModelReader>(weights, component, stage, lora_);
     auto net = std::make_unique<ncnn::Net>();
     auto& opt = net->opt;
     opt.use_cuda = true;
@@ -155,7 +163,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     }
     if (net->load_model(*reader) || !reader->complete())
     {
-        error = "cannot load all CUDA model weights from " + base + ".ncnn.bin";
+        error = "cannot load all CUDA model weights from " + weights;
         return nullptr;
     }
     weights_ = std::move(reader);

@@ -14,6 +14,8 @@ Generate a video with stereo audio from a prompt, keyframes or multimodal refere
 
 The text encoder and DiT support BF16 and packed INT4 weights. W4A16 and W4A8 use the same INT4 files. The runtime streams weights and tiles DiT and VAE execution to fit the requested memory budgets. It writes 24 fps WebM or lossless Matroska files. Tokenization, inference and media output run in the native executable.
 
+For repeated shots, [batch jobs or keep a worker running](USAGE.md#batch-and-service). The planner tries to keep the full DiT on the GPU throughout denoising. You can also [merge a fixed LoRA offline](USAGE.md#offline-lora-fusion) to remove its per-step projection work.
+
 ## Build from source
 
 Use Windows x64 with Git, Visual Studio C++ build tools, the Windows SDK, CMake 3.24 or newer, Ninja, the CUDA Toolkit and cuDNN. Set `CUDA_PATH` to the toolkit directory. Make cuDNN headers and libraries available to the compiler and CMake, and put the runtime DLLs on `PATH`.
@@ -93,6 +95,8 @@ See [LICENSE](LICENSE) for the Apache-2.0 source license and third-party notices
 | Ref2VA（参考素材生成视频） | 最多 9 张图片、3 段视频和 3 段音频 |
 
 文本编码器和 DiT 支持 BF16 权重和打包的 INT4 权重。W4A16 与 W4A8 共用同一套 INT4 文件。程序会根据内存和显存预算，按需传输权重，并对 DiT 和 VAE 分块计算。分词、推理和音视频输出均由本地可执行程序完成，可输出 24 帧/秒的 WebM 或无损 Matroska 视频。
+
+连续生成多个镜头时，可以使用[批量推理或常驻服务](USAGE.md#批量推理与常驻服务)。显存足够时，程序会在整个去噪阶段将全部 DiT 权重留在显卡上。使用固定的 LoRA 时，还可以[离线融合权重](USAGE.md#离线融合-lora)，省去每步的低秩投影计算。
 
 ### 从源码编译
 

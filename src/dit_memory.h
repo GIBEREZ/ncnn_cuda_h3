@@ -20,6 +20,6 @@ struct DitMemoryUsage
 // rows includes reference, text, video and audio tokens. An unknown audio
 // count (zero) uses the non-text row count as a bound on each latent input.
 DitMemoryUsage estimate_dit_memory(std::string& error, const MemoryGraph& graph,
-    const std::vector<unsigned char>& tile_lengths, uint64_t rows, uint64_t text_rows, int ffn_rows,
-    bool w4a8, uint64_t audio_rows = 0);
+    const std::vector<unsigned char>& tile_lengths, uint64_t rows, uint64_t text_rows, int ffn_rows, bool w4a8,
+    uint64_t audio_rows = 0, bool deferred_adaln = false);
 }

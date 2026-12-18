@@ -5,6 +5,7 @@
 #include "weight_stream.h"
 #include <command.h>
 #include <net.h>
+#include <cstdio>
 #include <unordered_map>
 
 namespace h3
@@ -12,6 +13,43 @@ namespace h3
 namespace
 {
 using ncnn::CudaMat;
+
+struct DeferredProjection
+{
+    const ncnn::Layer* gemm;
+    std::vector<CudaMat> inputs;
+};
+
+// Slice(A * B + C, axis=1)[i] = A * Slice(B)[i] + Slice(C)[i].
+// Here B is a small modulation table and C is one row broadcast over tokens.
+// Using the graph's own Slice and Gemm preserves the bias and BF16 rounding.
+bool defer_adaln(std::string& error, const ncnn::Layer& gemm, const ncnn::Layer& slice,
+    const std::vector<CudaMat>& inputs, std::unordered_map<int, DeferredProjection>& pending, const ncnn::Option& opt)
+{
+    if (!pending.empty() || inputs.size() != 3 || slice.tops.size() != 6 || inputs[0].dims != 2 || inputs[1].dims != 2
+        || inputs[2].dims != 2 || inputs[0].w != inputs[1].h || inputs[1].w != 6 * kDiTWidth
+        || inputs[2].w != inputs[1].w || inputs[2].h != 1)
+    {
+        error = "unexpected AdaLN inputs at " + gemm.name;
+        return false;
+    }
+    std::vector<CudaMat> table(6), bias(6);
+    if (slice.forward({ inputs[1] }, table, opt) || slice.forward({ inputs[2] }, bias, opt))
+    {
+        error = "cannot split AdaLN parameters at " + slice.name;
+        return false;
+    }
+    for (size_t j = 0; j < slice.tops.size(); ++j)
+    {
+        if (table[j].w != kDiTWidth || bias[j].w != kDiTWidth)
+        {
+            error = "invalid AdaLN slice width at " + slice.name;
+            return false;
+        }
+        pending.emplace(slice.tops[j], DeferredProjection { &gemm, { inputs[0], table[j], bias[j] } });
+    }
+    return true;
+}
 
 bool row_gemm(std::string& error, const MemoryNode& node)
 {
@@ -155,6 +193,7 @@ bool H3ModelSet::run_dit(std::string& error, Component component, const std::vec
     }
 
     const size_t loads = weights_->stream_loads();
+    std::unordered_map<int, DeferredProjection> pending;
     std::vector<CudaMat> in, out;
     for (size_t i = 0; i < layers.size();)
     {
@@ -175,6 +214,22 @@ bool H3ModelSet::run_dit(std::string& error, Component component, const std::vec
         in.reserve(layer.bottoms.size());
         for (int b : layer.bottoms)
         {
+            if (values[b].empty() && !pending.empty())
+            {
+                const auto it = pending.find(b);
+                if (it != pending.end())
+                {
+                    const auto& p = it->second;
+                    std::vector<CudaMat> projected(1);
+                    if (p.gemm->forward(p.inputs, projected, opt) || projected[0].empty())
+                    {
+                        error = "deferred AdaLN projection failed at " + p.gemm->name;
+                        return false;
+                    }
+                    values[b] = projected[0];
+                    pending.erase(it);
+                }
+            }
             if (values[b].empty())
             {
                 error = "missing DiT input " + blobs[b].name + " at " + layer.name;
@@ -182,6 +237,14 @@ bool H3ModelSet::run_dit(std::string& error, Component component, const std::vec
             }
             in.push_back(values[b]);
             if (--consumers[b] == 0) values[b].release();
+        }
+        if (region == 2 && plan.deferred_adaln)
+        {
+            if (!defer_adaln(error, layer, *layers[i + 1], in, pending, opt))
+                return false;
+            in.clear();
+            i += length;
+            continue;
         }
         out.resize(tops.size());
         if (region)
@@ -208,7 +271,14 @@ bool H3ModelSet::run_dit(std::string& error, Component component, const std::vec
         i += length;
     }
 
-    if (weights_->stream_loads() - loads != plan.streamed.size())
+    if (!pending.empty())
+    {
+        error = "unconsumed deferred AdaLN projections";
+        return false;
+    }
+    const size_t reads = weights_->stream_loads() - loads;
+    std::fprintf(stderr, "DiT streamed Gemm loads: %zu (planned %zu)\n", reads, plan.streamed.size());
+    if (reads != plan.streamed.size() || (memory_plan_.dit_residency == DitResidency::Required && reads))
     {
         error = "DiT projection load count differs from the streaming plan";
         return false;

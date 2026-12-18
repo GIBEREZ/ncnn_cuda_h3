@@ -164,6 +164,58 @@ The runtime applies LoRA updates to floating-point weights during loading. For W
 
 Repeat `--lora` to combine adapters. Supply scales in the same order. The pi-H3 presets require `transformer/pi-h3.safetensors` in the model directory. Keep the original adapter filename so the runtime can identify its schedule.
 
+## Offline LoRA fusion
+
+For repeated shots with the same adapter, export to a **new directory** once. The exporter writes a separate `transformer-core.ncnn.bin` and `manifest.txt`. The packed H3 core needs about 10.52 GiB of free disk space per combination. The original model stays intact.
+
+```powershell
+$env:NCNN_CUDA_GEMM_W4A8 = '1'
+.\run.ps1 -m model/h3-int4 --accelerate 2 --lora-base model/h3 --export-lora model/fused-pi2-w4
+.\run.ps1 -m model/h3-int4 --accelerate 2 --fused-lora model/fused-pi2-w4 `
+    -p 'A red ceramic teapot rotates on a table.' -s '832,480' -f 124 -o teapot.webm
+```
+
+Keep the source weights and adapters unchanged until export finishes. Use the same model, transformer family, adapter files, order and strengths for export and generation. The original adapters still provide the schedule and modulation tables. The fused core skips the corresponding runtime LoRA updates. For Ref2VA, specify `-t ref2va` and a matching `--lora` when exporting.
+
+**INT4 fusion is lossy.** For packed H3 projections, the exporter reads the original BF16 weights, merges the update in FP32 and quantizes once to ncnn INT4 minmax (`18=401`). Supply the matching BF16 directory with `--lora-base` or keep it under `h3` next to the INT4 directory. Only export needs this BF16 copy. Omit `--lora-base` for floating-point models. Re-export to a new directory after changing weights.
+
+Quantization can erase small adapter updates. Check the image and motion against the same seed without `--fused-lora`. Omitting that flag keeps the runtime BF16 residuals on packed projections.
+
+For the 832×480, 124-frame example above, the two-step fused core used 10,772 MiB of weights and the planner estimated 13,130 MiB for the DiT stage. Runtime LoRA factors add 405 MiB of weights. To check your own budget, append `--estimate-memory --dit-residency required --vram-budget 13312` to the generation command. Remove `--estimate-memory` to run. Check for `DiT streamed Gemm loads: 0` after each step.
+
+## Batch and service
+
+Write one array of CLI strings per line to a UTF-8 file. Each job needs a distinct `-o` path. This example creates two independent videos.
+
+```powershell
+$env:NCNN_CUDA_GEMM_W4A8 = '1'
+@'
+["-p","A red ceramic teapot rotates on a table.","-r","42","-o","red.webm"]
+["-p","A blue ceramic teapot in soft morning light.","-r","43","-o","blue.webm"]
+'@ | Set-Content -Encoding utf8 shots.jsonl
+.\run.ps1 --batch shots.jsonl -m model/h3-int4 --accelerate 2 -s '832,480' -f 124
+```
+
+The batch encodes all inputs, denoises all clips with a single DiT load and then decodes each output. It holds intermediate results in host RAM. Split large batches if the memory check fails. Jobs share the same device, model, budgets, residency mode, adapters, step settings and transformer family. T2VA and FL2VA can share a batch. Run Ref2VA separately. A failure stops the batch and does not roll back files already written.
+
+Start a persistent worker from a shell with the CUDA DLLs on PATH.
+
+```powershell
+$env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
+.\build\src\ncnn_cuda_h3.exe --serve -m model/h3-int4 --accelerate 2 -s '832,480' -f 124
+```
+
+Send one UTF-8 JSON array per line on stdin. Use a nested array for a batch. Each line receives one JSON response on stdout with `ok`, `seconds`, `outputs` and `error`. Read diagnostics on stderr separately.
+
+```jsonl
+["-p","A teapot.","-o","one.webm"]
+[["-p","Clouds.","-o","two.webm"],["-p","Waves.","-o","three.webm"]]
+"reset"
+"quit"
+```
+
+The worker handles one request at a time. It reuses the configured LoRA and the last plain-text encoding up to 16 MiB. It retains the DiT across requests only if the other stages fit alongside it. On 16 GB GPUs, send multiple shots in a single batch to share one DiT load. Send `"reset"` when replacing files in place. `"quit"` or EOF ends the process.
+
 ## Modulation cache
 
 The program looks for a matching BF16 bank before sampling. On a cache miss it computes the modulations and saves a bank under `%TEMP%\ncnn_cuda_h3\banks`. The first run can take longer. To prepare a portable bank in a writable model directory, run the following command.
@@ -192,7 +244,7 @@ These **estimates** use 75,904 rows and a cached BF16 bank on an RTX 4080 SUPER.
 
 With a 13,952 MiB budget, building a missing modulation bank has a separate estimated VRAM peak of 13,936 MiB. The decoder needs about 3,361 MiB of host RAM. The planner will reject `--ram-budget 3200` for this example.
 
-The [planner](src/memory_budget.cpp) accounts for tensor lifetimes and temporary storage. It can stream projections and split the feed-forward network into row tiles. [AdaLN](src/tile_compute.cpp) runs in batches of up to 1,024 rows. Attention still sees the entire sequence. If the plan exceeds the available budget, reduce the frame count, resolution or reference size.
+The [planner](src/memory_budget.cpp) sizes FFN tiles and tracks tensor lifetimes. The default `--dit-residency auto` tries [on-demand AdaLN](src/dit_execution.cpp) to keep all DiT weights on the GPU during denoising. It falls back to budget-based weight streaming and 1,024-row AdaLN tiles. `required` fails before inference if the complete DiT cannot fit. `stream` selects the previous placement policy, which can also keep all weights if space allows. Attention uses the full sequence in every mode. Check for `DiT streamed Gemm loads: 0` on every step. This counter tracks application-level loads only.
 
 ## Command-line options
 
@@ -217,6 +269,10 @@ Run `.\run.ps1 -h` to see the available options.
 | `--reference-video-short-edge N` | Ref2VA video short edge, default 768 |
 | `--lora PATH`, `--lora-scale VALUE` | Adapter file and strength, default 1 |
 | `--bake-modulations TYPE` | Prepare a bank for `none`, `video`, `audio` or `both` and exit |
+| `--export-lora DIR`, `--fused-lora DIR` | Export or use a fused DiT core |
+| `--lora-base DIR` | Original BF16 model for INT4 export, defaults to sibling `h3` |
+| `--dit-residency MODE` | `auto`, `required` or `stream` |
+| `--batch FILE`, `--serve` | Run a JSONL batch or a persistent stdin worker |
 | `--ram-budget MiB`, `--vram-budget MiB` | Host and device memory budgets, default 0 for automatic planning |
 | `--estimate-memory` | Print the memory plan and exit |
 
@@ -388,6 +444,58 @@ $env:NCNN_CUDA_GEMM_W4A8 = '1'
 
 可以重复使用 `--lora` 组合多个适配器，并按对应顺序用 `--lora-scale` 指定强度。pi-H3 预设需要模型目录中的 `transformer/pi-h3.safetensors`。请保留适配器原始文件名，以便程序识别对应的采样时间表。
 
+### 离线融合 LoRA
+
+同一适配器需要反复使用时，可以提前把增量合入 DiT 权重。指定一个**尚不存在的目录**，程序会单独写出 `transformer-core.ncnn.bin` 和 `manifest.txt`，保留原始模型。当前 H3 INT4 模型每套组合需要约 10.52 GiB 可用磁盘空间。
+
+```powershell
+$env:NCNN_CUDA_GEMM_W4A8 = '1'
+.\run.ps1 -m model/h3-int4 --accelerate 2 --lora-base model/h3 --export-lora model/fused-pi2-w4
+.\run.ps1 -m model/h3-int4 --accelerate 2 --fused-lora model/fused-pi2-w4 `
+    -p 'A red ceramic teapot rotates on a table.' -s '832,480' -f 124 -o teapot.webm
+```
+
+导出期间请勿改动源权重或适配器文件。推理时请保持基础模型、DiT 类型、适配器文件、顺序和强度与导出时一致。原适配器仍用于选择采样时间表和生成调制参数，已融合的 DiT 投影会跳过运行时增量计算。导出 Ref2VA 权重时，指定 `-t ref2va` 和对应的 `--lora`。
+
+**INT4 离线融合有损。** 对于打包的 H3 投影，程序读取原始 BF16 权重，在 FP32 下合入增量，再按 ncnn 的 INT4 minmax 格式（`18=401`）量化一次。用 `--lora-base` 指定对应的 BF16 模型，默认查找 INT4 模型目录同级的 `h3`。只有导出时需要这份 BF16 权重。直接导出浮点模型时请省略 `--lora-base`。更改权重后请重新导出到新目录。
+
+量化可能丢失较小的增量。建议用同一种子检查画面与动作。省略 `--fused-lora` 即可继续使用运行时 BF16 低秩计算。
+
+以上述 832×480、124 帧为例，两步融合版 DiT 权重占 10,772 MiB，规划器估计去噪阶段需要 13,130 MiB 显存。运行时 LoRA 还要额外存放 405 MiB 权重。在生成命令末尾加上 `--estimate-memory --dit-residency required --vram-budget 13312` 即可先检查预算。去掉 `--estimate-memory` 后执行推理，检查每一步是否都显示 `DiT streamed Gemm loads: 0`。
+
+### 批量推理与常驻服务
+
+每行写一组命令行字符串参数，保存为 UTF-8 JSONL 文件。每个任务都要单独指定 `-o`，路径不能重复。下面的命令生成两个独立视频。
+
+```powershell
+$env:NCNN_CUDA_GEMM_W4A8 = '1'
+@'
+["-p","A red ceramic teapot rotates on a table.","-r","42","-o","red.webm"]
+["-p","A blue ceramic teapot in soft morning light.","-r","43","-o","blue.webm"]
+'@ | Set-Content -Encoding utf8 shots.jsonl
+.\run.ps1 --batch shots.jsonl -m model/h3-int4 --accelerate 2 -s '832,480' -f 124
+```
+
+程序会先编码整批输入，再加载一次 DiT，逐镜头去噪，最后统一解码并分别写出文件。中间结果保存在系统内存中，超过内存预算时请拆成较小的批次。批内的设备、模型、内存和显存预算、常驻策略、适配器、步数设置及 DiT 类型必须一致。文生视频与关键帧生视频可以混合，Ref2VA 需单独成批。出错时该批停止，已写出的文件会保留。
+
+也可以启动本地常驻进程。
+
+```powershell
+$env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
+.\build\src\ncnn_cuda_h3.exe --serve -m model/h3-int4 --accelerate 2 -s '832,480' -f 124
+```
+
+向标准输入每行发送一组 UTF-8 JSON 数组，二维数组表示一批任务。标准输出每行返回一条 JSON，含 `ok`、`seconds`、`outputs`、`error`。日志写入标准错误流。
+
+```jsonl
+["-p","A teapot.","-o","one.webm"]
+[["-p","Clouds.","-o","two.webm"],["-p","Waves.","-o","three.webm"]]
+"reset"
+"quit"
+```
+
+常驻进程按顺序执行请求，可复用已配置的 LoRA 和最近一次纯文本编码结果（上限 16 MiB）。显存能同时容纳其他阶段时，才会跨请求保留 DiT。16 GB 显卡建议把多个镜头放在同一批里，共用一次 DiT 加载。原地替换模型文件时发送 `"reset"` 清理缓存。发送 `"quit"` 或关闭输入流结束服务。
+
 ### 调制缓存
 
 采样前，程序会查找匹配的 BF16 调制参数。如果找不到，就会重新计算并将结果保存在 `%TEMP%\ncnn_cuda_h3\banks` 下，因此首次运行可能耗时较长。若模型目录可写，可以用下面的命令预先生成一份可随模型一起复制的缓存。
@@ -416,7 +524,7 @@ $env:NCNN_CUDA_GEMM_W4A8 = '1'
 
 当显存预算为 13,952 MiB 且缺少调制缓存时，程序还需单独构建缓存，该阶段的显存峰值预计为 13,936 MiB。视频解码器需要约 3,361 MiB 系统内存，因此本例使用 `--ram-budget 3200` 会导致内存预算检查失败。
 
-[内存规划器](src/memory_budget.cpp)会根据张量的生命周期和临时存储需求安排内存。程序可以按需传输投影层权重，并对前馈网络按行分块。[AdaLN](src/tile_compute.cpp) 每批最多处理 1,024 行，注意力计算仍覆盖完整序列。如果估算结果超出可用预算，可以减少帧数、降低分辨率或缩小参考素材尺寸。
+[内存规划器](src/memory_budget.cpp)会根据张量生命周期选择前馈网络分块大小。默认 `--dit-residency auto` 通过[按需展开 AdaLN 参数](src/dit_execution.cpp)，优先在整个去噪阶段保留全部 DiT 权重。空间不足时回退到按预算流式加载权重和每块最多 1,024 行的 AdaLN。`required` 要求 DiT 全常驻，预算不足时在推理前报错。`stream` 使用原有预算策略，显存足够时也可能全常驻。三种模式均保留完整注意力序列。每步日志中的 `DiT streamed Gemm loads: 0` 表示应用没有逐层重载权重，操作系统层面的显存换页不在此计数内。
 
 ### 命令行参数
 
@@ -441,5 +549,9 @@ $env:NCNN_CUDA_GEMM_W4A8 = '1'
 | `--reference-video-short-edge N` | Ref2VA 参考视频的短边长度，默认 768 像素 |
 | `--lora PATH`、`--lora-scale VALUE` | LoRA 适配器文件和强度，默认强度为 1 |
 | `--bake-modulations TYPE` | 生成指定类型的调制缓存后退出，可选 `none`、`video`、`audio` 或 `both` |
+| `--export-lora DIR`、`--fused-lora DIR` | 导出或使用离线融合的 DiT 权重 |
+| `--lora-base DIR` | 导出 INT4 权重所需的原始 BF16 模型，默认查找同级的 `h3` |
+| `--dit-residency MODE` | 常驻策略，可选 `auto`、`required` 或 `stream` |
+| `--batch FILE`、`--serve` | 执行 JSONL 批次或启动标准输入常驻服务 |
 | `--ram-budget MiB`、`--vram-budget MiB` | 分别设置系统内存和显存预算，默认值 0 表示自动规划 |
 | `--estimate-memory` | 输出内存和显存规划后退出 |
