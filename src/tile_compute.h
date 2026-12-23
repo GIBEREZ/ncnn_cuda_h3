@@ -9,6 +9,10 @@
 
 namespace h3
 {
+// H3 residuals can exceed 7e6. A power of two preserves FP16 significands.
+constexpr float kFp16ResidualScale = 1.f / 512.f;
+bool scale_fp16_residual(ncnn::CudaMat& value, const ncnn::Option& opt);
+
 // The graph matcher verifies the order, axes and private intermediate edges.
 // Only the first input is tiled. The result has the original graph's row order.
 bool run_cuda_tiles(std::string& error, const std::vector<ncnn::Layer*>& layers, size_t begin, size_t length,

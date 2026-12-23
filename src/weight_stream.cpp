@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <cuda_fp16.h>
 #include "weight_stream.h"
 #include "lora.h"
 #include "lora_residual.h"
 #include <gemm_cuda.h>
+#include <array>
 #include <modelbin.h>
 #include <net.h>
 #include <cstdio>
@@ -104,6 +106,21 @@ int ModelReader::load_residual(const std::string& name, std::shared_ptr<LoraResi
 
 namespace
 {
+// The source is BF16, including after offline LoRA fusion. Convert the
+// payload in place to avoid staging a full FP32 projection for each read.
+void bf16_to_fp16(ncnn::Mat& matrix)
+{
+    static const auto table = [] {
+        std::array<uint16_t, 65536> entries {};
+        for (size_t i = 0; i < entries.size(); ++i)
+            entries[i] = __half_as_ushort(__float2half_rn(ncnn::bfloat16_to_float32(uint16_t(i))));
+        return entries;
+    }();
+    uint16_t* values = matrix;
+    for (int i = 0; i < matrix.w; ++i)
+        values[i] = table[values[i]];
+}
+
 // For an aligned BF16 B matrix the standard model reader would first expand
 // to FP32 and Gemm_cuda would immediately narrow it again. Bias still uses
 // the standard reader, including any precision conversion it requires.
@@ -119,6 +136,7 @@ public:
         if (type || w <= 0 || w % 2 || reader_.read(&tag, 4) != 4 || tag != 0x01348b83u) return {};
         ncnn::Mat t(w, size_t(2));
         if (t.empty() || reader_.read(t.data, w * size_t(2)) != w * size_t(2)) return {};
+        if (reader_.stage.fp16) bf16_to_fp16(t);
         return t;
     }
 
@@ -215,6 +233,7 @@ public:
         opt.use_bf16_storage = bf16_storage_;
         opt.use_fp16_storage = fp16_storage_;
         if (layer.load_param(params_)) return -1;
+        layer.alpha = alpha; // include the loaded network's FP16 residual scaling
         if (spans_->front().packed_int4)
         {
             const int ret = reader_.load_packed(layer, *spans_);
@@ -239,7 +258,9 @@ public:
                 std::fprintf(stderr, "Cannot load streamed Gemm %s tensor %zu\n", name.c_str(), i);
                 return -1;
             }
-            if (bf16 && (i != 0 || !opt.use_bf16_storage))
+            if (bf16 && i == 0 && opt.use_fp16_storage && !opt.use_bf16_storage)
+                bf16_to_fp16(t);
+            else if (bf16 && (i != 0 || !opt.use_bf16_storage))
                 t = ncnn::Mat::from_bfloat16(t, t.w);
             if (fp16 && (i != 0 || !opt.use_fp16_storage || opt.use_bf16_storage))
                 t = ncnn::Mat::from_float16(t, t.w);

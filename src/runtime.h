@@ -15,6 +15,7 @@ struct RuntimeConfig
     uint64_t ram_budget = 0;
     uint64_t vram_budget = 0;
     bool estimate_memory = false;
+    bool dit_fp16 = false;
     DitResidency dit_residency = DitResidency::Auto;
     std::string export_lora, fused_lora, lora_base;
 };

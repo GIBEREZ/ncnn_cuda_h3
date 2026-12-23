@@ -2,6 +2,7 @@
 #include <cuda_runtime_api.h>
 #include "tile_compute.h"
 #include "weight_stream.h"
+#include <binaryop_cuda.h>
 
 #include <algorithm>
 #include <climits>
@@ -9,6 +10,16 @@
 
 namespace h3
 {
+bool scale_fp16_residual(ncnn::CudaMat& value, const ncnn::Option& opt)
+{
+    ncnn::BinaryOp_cuda scale;
+    ncnn::ParamDict pd;
+    pd.set(0, ncnn::BinaryOp::Operation_MUL);
+    pd.set(1, 1);
+    pd.set(2, kFp16ResidualScale);
+    return value.elemsize == 2 && !scale.load_param(pd) && !scale.forward_inplace(value, opt);
+}
+
 namespace
 {
 using ncnn::CudaMat;
@@ -134,6 +145,11 @@ bool run_cuda_tiles(std::string& error, const std::vector<ncnn::Layer*>& layers,
             return failed(1);
         if (ffn)
         {
+            // Scale the linear branch before multiplication. Swish must
+            // see its original input. The bias-free down projection then
+            // contributes at the same scale as the residual shortcut.
+            if (opt.use_fp16_storage && !scale_fp16_residual(parts[0], opt))
+                return failed(3);
             if (layers[begin + 2]->forward_inplace(parts[1], opt))
                 return failed(2);
             reuse(expanded[0], parts[0].w, count);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dit_memory.h"
-#include "h3_config.h"
+#include "memory_budget.h"
 
 #include <algorithm>
 #include <climits>

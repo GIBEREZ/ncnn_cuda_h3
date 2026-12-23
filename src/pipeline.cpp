@@ -353,13 +353,13 @@ bool validate_batch(std::string& error, const std::vector<BatchJob>& jobs)
         const auto& c = job.config;
         const auto& r = job.request;
         if (config.model != c.model || config.gpu != c.gpu || config.ram_budget != c.ram_budget
-            || config.vram_budget != c.vram_budget || config.dit_residency != c.dit_residency
+            || config.vram_budget != c.vram_budget || config.dit_residency != c.dit_residency || config.dit_fp16 != c.dit_fp16
             || config.estimate_memory != c.estimate_memory || config.fused_lora != c.fused_lora
             || !c.export_lora.empty() || c.bake_modulations >= 0 || !same_adapters(request.loras, r.loras)
             || request.steps != r.steps || request.steps_explicit != r.steps_explicit
             || (request.workflow == Workflow::ReferenceToVideo) != (r.workflow == Workflow::ReferenceToVideo))
         {
-            error = "batch jobs must share model, device, budgets, DiT family, residency, adapters and schedule";
+            error = "batch jobs must share model, device, budgets, DiT family, precision, residency, adapters and schedule";
             return false;
         }
         std::error_code ec;
@@ -581,6 +581,7 @@ struct InferenceSession::Impl
     std::string model, fused;
     int gpu = -1;
     bool reference = false;
+    bool dit_fp16 = false;
     std::vector<LoraInput> adapters;
     std::unique_ptr<Lora> lora;
     TextCache text;
@@ -596,7 +597,7 @@ struct InferenceSession::Impl
     bool matches(const BatchJob& job) const
     {
         return model == job.config.model && gpu == job.config.gpu && fused == job.config.fused_lora
-            && reference == (job.request.workflow == Workflow::ReferenceToVideo)
+            && dit_fp16 == job.config.dit_fp16 && reference == (job.request.workflow == Workflow::ReferenceToVideo)
             && same_adapters(adapters, job.request.loras);
     }
 
@@ -606,6 +607,7 @@ struct InferenceSession::Impl
         gpu = job.config.gpu;
         fused = job.config.fused_lora;
         reference = job.request.workflow == Workflow::ReferenceToVideo;
+        dit_fp16 = job.config.dit_fp16;
         adapters = job.request.loras;
         if (!adapters.empty())
         {
@@ -743,6 +745,15 @@ bool InferenceSession::Impl::execute(std::string& error, const std::vector<Batch
         config.estimate_memory, config.dit_residency, cached_dit_bytes);
     if (!error.empty())
         return false;
+    auto& core = plan.stages[size_t(component)];
+    if (config.dit_fp16 && (core.int4 || core.w8a8 || core.adapter_bytes))
+    {
+        error = "--dit-precision fp16 requires a floating-point DiT model";
+        return false;
+    }
+    // Both precisions use two bytes per element. Keep the file and the
+    // modulation bank in their original format and convert on upload.
+    core.fp16 = config.dit_fp16;
     print_memory_plan(plan, config.estimate_memory);
     if (!plan.feasible)
     {
@@ -759,7 +770,6 @@ bool InferenceSession::Impl::execute(std::string& error, const std::vector<Batch
 
     // Conditioning can evict an old DiT. Once it has finished, only the
     // decoders need to coexist with the new DiT between requests.
-    const auto& core = plan.stages[size_t(component)];
     uint64_t conditioning_peak = 0, decoder_peak = 0;
     for (size_t i = 0; i < plan.stages.size(); ++i)
     {

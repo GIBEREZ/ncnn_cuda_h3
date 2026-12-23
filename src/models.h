@@ -63,5 +63,6 @@ struct ModelInput
 
 bool run_model(std::string& error, const ncnn::Net& net, const std::vector<ModelInput>& inputs,
     const std::vector<const char*>& names, std::vector<ncnn::Mat>& outputs);
+bool load_temporal_encoder_param(std::string& error, ncnn::Net& net, const std::string& param_path);
 ncnn::Mat unpack_float32(std::string& error, const ncnn::Mat& value);
 }

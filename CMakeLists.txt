@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
+include(cmake/h3_upstream.cmake)
 # On Chinese MSVC a UTF-8 console can make CMake decode /showIncludes as
 # CP936 twice. Ninja then silently misses header dependencies on rebuilds.
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")

@@ -4,10 +4,13 @@
 #include "runtime.h"
 #include "lora.h"
 #include "snake.h"
-#include "vae_encoder.h"
+#include "tile_compute.h"
 #include "weight_stream.h"
 
 #include <net.h>
+#include <gemm.h>
+#include <packing.h>
+#include <rmsnorm.h>
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
@@ -80,7 +83,8 @@ void H3ModelSet::set_memory_plan(MemoryPlan plan)
     const auto core = size_t(loaded_);
     if ((loaded_ != Component::TransformerCore && loaded_ != Component::ReferenceTransformerCore)
         || !plan.stages[core].used || !memory_plan_.stages[core].streamed.empty() || !plan.stages[core].streamed.empty()
-        || memory_plan_.stages[core].resident != plan.stages[core].resident)
+        || memory_plan_.stages[core].resident != plan.stages[core].resident
+        || memory_plan_.stages[core].fp16 != plan.stages[core].fp16)
         release();
     memory_plan_ = std::move(plan);
 }
@@ -91,6 +95,62 @@ void H3ModelSet::release()
     weights_.reset();
     dit_pool_.reset();
     loaded_ = Component::Count;
+}
+
+// H3 keeps its latent projections in FP32 and explicitly casts at four
+// graph boundaries. Change only the loaded network, never the model files.
+static bool configure_fp16_dit(ncnn::Net& net)
+{
+    if (!net.opt.use_fp16_storage || net.opt.use_bf16_storage)
+        return false;
+    int to_half = 0, to_float = 0, projections = 0, norms = 0, merges = 0;
+    for (auto* layer : net.mutable_layers())
+    {
+        if (layer->featmask & 4)
+            layer->featmask |= 2; // disable FP16 wherever the exporter disabled BF16
+        // Scale each contribution to the text and joint residual streams.
+        // RMSNorm(s*x, s*s*eps) = RMSNorm(x, eps) for positive s. Keep the
+        // per-head Q/K norms and the final latent projections unchanged.
+        if (auto* gemm = dynamic_cast<ncnn::Gemm*>(layer))
+        {
+            if (gemm->constantB && gemm->constantN == kDiTWidth
+                && (gemm->constantK == 5120 || gemm->constantK == kDiTHeads * kDiTHeadWidth))
+            {
+                gemm->alpha *= kFp16ResidualScale;
+                ++projections;
+            }
+        }
+        if (auto* norm = dynamic_cast<ncnn::RMSNorm*>(layer))
+        {
+            if (norm->affine_size == kDiTWidth)
+            {
+                norm->eps *= kFp16ResidualScale * kFp16ResidualScale;
+                ++norms;
+            }
+        }
+        if (layer->type == "Concat" && layer->name == "pack_modalities")
+            ++merges;
+        if (layer->type != "Packing")
+            continue;
+        auto* cast = dynamic_cast<ncnn::Packing*>(layer);
+        if (!cast || cast->out_elempack != 1)
+            return false;
+        const bool down = cast->cast_type_from == 1 && cast->cast_type_to == 5;
+        const bool up = cast->cast_type_from == 5 && cast->cast_type_to == 1;
+        if (!down && !up)
+            return false;
+        ncnn::ParamDict pd;
+        pd.set(0, 1);
+        pd.set(1, cast->use_padding);
+        pd.set(2, down ? 1 : 2);
+        pd.set(3, down ? 2 : 1);
+        if (cast->load_param(pd) != 0 || !cast->support_fp16_storage)
+            return false;
+        to_half += down;
+        to_float += up;
+    }
+    return to_half == 2 && to_float == 2 && projections == kDiTBlocks + 3
+        && norms == 2 * kDiTBlocks + 6 && merges == 1;
 }
 
 ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
@@ -107,10 +167,12 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     opt.use_cuda = true;
     opt.use_vulkan_compute = false;
     opt.use_packing_layout = false;
-    opt.use_fp16_packed = opt.use_fp16_storage = opt.use_fp16_arithmetic = false;
+    opt.use_fp16_packed = opt.use_fp16_arithmetic = false;
+    opt.use_fp16_storage = stage.fp16;
     opt.use_bf16_packed = false;
-    opt.use_bf16_storage = model_bf16(component);
-    opt.use_int8_inference = opt.use_int8_storage = opt.use_int8_arithmetic = true;
+    opt.use_bf16_storage = model_bf16(component) && !stage.fp16;
+    // Long SDPA can otherwise select an INT8 kernel even for dense weights.
+    opt.use_int8_inference = opt.use_int8_storage = opt.use_int8_arithmetic = !stage.fp16;
     // ncnn-cuda shares a small stream-ordered pool across extractors. In
     // particular, SDPA can release scratch instead of retaining it per block.
     opt.use_local_pool_allocator = true;
@@ -133,7 +195,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     opt.use_winograd_convolution = false;
     opt.lightmode = true;
     std::fprintf(stderr, "Loading %s (%s, %zu streamed Gemm layers, %zu W8A8, %zu INT4)\n", model_path(component),
-        opt.use_bf16_storage ? "BF16" : "FP32", stage.streamed.size(), stage.w8a8, stage.int4);
+        stage.fp16 ? "FP16" : opt.use_bf16_storage ? "BF16" : "FP32", stage.streamed.size(), stage.w8a8, stage.int4);
     if (!register_streamed_gemm(*net, *reader)
         || ((component == Component::AudioEncoder || component == Component::AudioDecoder) && !register_snake_layer(*net)))
     {
@@ -146,6 +208,11 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
     if (!ok || !opt.use_cuda)
     {
         if (error.empty()) error = "cannot load CUDA graph " + param;
+        return nullptr;
+    }
+    if (stage.fp16 && !configure_fp16_dit(*net))
+    {
+        error = "FP16 DiT requires CUDA FP16 storage and the standard H3 latent precision boundaries";
         return nullptr;
     }
     for (const auto* layer : net->layers())

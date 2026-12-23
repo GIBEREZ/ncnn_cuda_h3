@@ -5,6 +5,7 @@
 #include "weight_stream.h"
 #include <command.h>
 #include <net.h>
+#include <cmath>
 #include <cstdio>
 #include <unordered_map>
 
@@ -175,7 +176,18 @@ bool H3ModelSet::run_dit(std::string& error, Component component, const std::vec
     {
         const auto it = ports.find(input.name);
         ncnn::Mat x;
-        if (opt.use_bf16_storage && !input.fp32 && input.value.elembits() == 32)
+        if (opt.use_fp16_storage && !input.fp32)
+        {
+            // The fixed modulation bank is always stored as BF16.
+            ncnn::Mat fp32;
+            if (input.value.elembits() == 16)
+                ncnn::cast_bfloat16_to_float32(input.value, fp32);
+            else
+                fp32 = input.value;
+            if (!fp32.empty() && fp32.elembits() == 32)
+                ncnn::cast_float32_to_float16(fp32, x);
+        }
+        else if (opt.use_bf16_storage && !input.fp32 && input.value.elembits() == 32)
             ncnn::cast_float32_to_bfloat16(input.value, x);
         else
             x = input.value;
@@ -257,6 +269,14 @@ bool H3ModelSet::run_dit(std::string& error, Component component, const std::vec
             error = "DiT CUDA forward failed at " + layer.name + " (" + std::to_string(ret) + ")";
             return false;
         }
+        // The normalized text and the two FP32 latent projections start
+        // a new residual stream when they are concatenated.
+        if (opt.use_fp16_storage && layer.name == "pack_modalities"
+            && (out.size() != 1 || !scale_fp16_residual(out.front(), opt)))
+        {
+            error = "cannot scale FP16 DiT residuals";
+            return false;
+        }
         for (size_t j = 0; j < tops.size(); ++j)
         {
             if (j >= out.size() || out[j].empty())
@@ -293,6 +313,21 @@ bool H3ModelSet::run_dit(std::string& error, Component component, const std::vec
         {
             error = std::string("cannot download DiT output ") + name;
             return false;
+        }
+        if (opt.use_fp16_storage)
+        {
+            if (y.elembits() != 32 || y.dims != 2 || y.elempack != 1)
+            {
+                error = std::string("expected FP32 latent output at ") + name;
+                return false;
+            }
+            const float* data = y;
+            for (size_t i = 0; i < size_t(y.w) * y.h; ++i)
+                if (!std::isfinite(data[i]))
+                {
+                    error = std::string("non-finite FP16 DiT result at ") + name;
+                    return false;
+                }
         }
         outputs.push_back(unpack_float32(error, y));
         if (!error.empty()) return false;

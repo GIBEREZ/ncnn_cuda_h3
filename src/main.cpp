@@ -44,6 +44,7 @@ void print_usage()
         "  --fused-lora DIR                  use exported weights with the same adapter and scale\n"
         "  --bake-modulations TYPE           build a bank only: none, video, audio, both\n"
         "  --dit-residency MODE              auto (default), required or stream\n"
+        "  --dit-precision TYPE              bf16 (default) or fp16 for a floating-point DiT\n"
         "  --ram-budget MiB                  process RAM budget (0=auto, default)\n"
         "  --vram-budget MiB                 CUDA memory budget (0=auto, default)\n"
         "  --estimate-memory                 calculate the memory plan without running inference\n"
@@ -173,6 +174,12 @@ bool h3::cli::parse_arguments(
             if (value.empty() || !config.export_lora.empty() || !config.fused_lora.empty())
                 return fail("specify only one --export-lora DIR or --fused-lora DIR");
             (option == "--export-lora" ? config.export_lora : config.fused_lora) = value;
+        }
+        else if (option == "--dit-precision")
+        {
+            if (value != "fp16" && value != "bf16")
+                return fail("--dit-precision expects bf16 or fp16");
+            config.dit_fp16 = value == "fp16";
         }
         else if (option == "--dit-residency")
         {

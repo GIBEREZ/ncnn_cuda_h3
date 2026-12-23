@@ -1,0 +1,3 @@
+[submodule "ncnn_vulkan_h3"]
+	path = ncnn_vulkan_h3
+	url = https://github.com/nihui/h3-ncnn-vulkan.git

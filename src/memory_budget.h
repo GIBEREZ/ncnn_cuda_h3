@@ -13,6 +13,7 @@
 
 namespace h3
 {
+constexpr int kAdaLNTileRows = 1024;
 class Lora;
 // Stream retains the original budget-based paging policy for A/B tests.
 enum class DitResidency
@@ -41,6 +42,7 @@ enum class Component
 struct StageMemory
 {
     bool used = false;
+    bool fp16 = false;
     uint64_t resident = 0;
     uint64_t workspace = 0;
     uint64_t stream_bytes = 0;

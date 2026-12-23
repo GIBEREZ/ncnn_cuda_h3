@@ -19,24 +19,25 @@ Transformer::Transformer(
     , layout_(layout)
 {
     const int count = (int)layout.positions.size();
-    cos_.create(96, count, 1);
-    sin_.create(96, count, 1);
+    cos_.create(kDiTRotaryWidth, count, 1);
+    sin_.create(kDiTRotaryWidth, count, 1);
     if (cos_.empty() || sin_.empty())
         return;
-    float frequency[16];
-    for (int j = 0; j < 16; j++)
-        frequency[j] = 1.f / std::pow(10000.f, (float)j / 16);
+    constexpr int frequencies = kDiTRotaryWidth / 6;
+    float frequency[frequencies];
+    for (int j = 0; j < frequencies; j++)
+        frequency[j] = 1.f / std::pow(10000.f, (float)j / frequencies);
     for (int i = 0; i < count; i++)
     {
         float* cosine = cos_.channel(0).row(i);
         float* sine = sin_.channel(0).row(i);
         for (int axis = 0; axis < 3; axis++)
-            for (int j = 0; j < 16; j++)
+            for (int j = 0; j < frequencies; j++)
             {
                 const float angle = (float)layout.positions[i][axis] * frequency[j];
-                const int offset = axis * 16 + j;
-                cosine[offset] = cosine[offset + 48] = std::cos(angle);
-                sine[offset] = sine[offset + 48] = std::sin(angle);
+                const int offset = axis * frequencies + j;
+                cosine[offset] = cosine[offset + kDiTRotaryWidth / 2] = std::cos(angle);
+                sine[offset] = sine[offset + kDiTRotaryWidth / 2] = std::sin(angle);
             }
     }
 }
@@ -163,6 +164,17 @@ TransformerLayout make_transformer_layout(std::vector<int> tags, const std::vect
     TransformerLayout layout, audio_layout;
     layout.tags = std::move(tags);
     layout.text_rows = (int)layout.tags.size();
+    size_t rows = layout.tags.size() + size_t(width / 2) * (height / 2) * frames + 2 * audio_frames;
+    size_t audio_rows = 0;
+    for (const auto& condition : conditions)
+    {
+        rows += size_t(condition.video.w / 2) * (condition.video.h / 2) * condition.video.d;
+        audio_rows += condition.audio.h;
+    }
+    layout.positions.reserve(rows + audio_rows);
+    layout.tags.reserve(rows + audio_rows);
+    audio_layout.positions.reserve(audio_rows);
+    audio_layout.tags.reserve(audio_rows);
     for (int i = 0; i < layout.text_rows; i++)
         layout.positions.push_back({ (double)i, 0.0, 0.0 });
     const double area = std::sqrt((double)width * height);

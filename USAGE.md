@@ -4,11 +4,16 @@
 
 [Build the application](README.md#build-from-source) before running these PowerShell examples from the repository root. Quote each resolution so PowerShell passes it as a single argument. Set `CUDA_VISIBLE_DEVICES` before launch to select a physical GPU. The program uses logical device 0.
 
-[Model files](#model-files) · [INT4](#int4-weights) · [Examples](#generate-a-video) · [Acceleration](#accelerated-sampling) · [LoRA](#lora) · [Memory](#memory-planning) · [Options](#command-line-options)
+[Model files](#model-files) · [INT4](#int4-weights) · [Examples](#generate-a-video) · [Acceleration](#accelerated-sampling) · [LoRA](#lora) · [Modulation cache](#modulation-cache) · [Memory](#memory-planning) · [Options](#command-line-options)
 
 ## Model files
 
-Download the ncnn export from [Hugging Face](https://huggingface.co/nihui-szyl/h3-ncnn/tree/main/h3) or [ModelScope](https://www.modelscope.cn/models/nihuisyzl/h3-ncnn). Keep the license and notices with the files. The examples below use the Hugging Face CLI. If the files are already installed, select their directory with `-m`.
+| Download | Local directory | What to install |
+| --- | --- | --- |
+| [W4A8 on ModelScope · GIBEREZ/MiniMax-H3-ncnn-W4A8](https://www.modelscope.cn/models/GIBEREZ/MiniMax-H3-ncnn-W4A8) | `model/h3-int4` | Quantized weights plus the [shared files from the base model](#int4-weights) |
+| BF16 base model on [ModelScope](https://www.modelscope.cn/models/nihuisyzl/h3-ncnn) or [Hugging Face](https://huggingface.co/nihui-szyl/h3-ncnn/tree/main/h3) | `model/h3` | Choose the components for your workflow below |
+
+Keep the license and notices with the files. Point `-m` at the directory containing `processor/`, `text_encoder/` and `transformer/`. The examples below use the Hugging Face CLI for the base model.
 
 ### BF16 text to video
 
@@ -65,7 +70,7 @@ W4A16 and W4A8 use the same ncnn Gemm weights. The tested export uses `18=401` w
 | T2VA and FL2VA | 313 | 11,294,911,524 |
 | Ref2VA | 313 | 11,294,911,524 |
 
-If you already have a complete INT4 model, point `-m` at its root. If you have only the three converted `.param` and `.bin` pairs, start with a new `model/h3-int4` directory. Keep the original BF16 directory intact. Copy each converted pair into the matching relative location.
+Copy the quantized files from ModelScope into a separate `model/h3-int4` directory. Preserve the relative paths and the `.MODIFIED.txt` notices. Each pair consists of a `.param` and a `.bin` file.
 
 ```text
 model/h3-int4/
@@ -74,11 +79,14 @@ model/h3-int4/
     transformer/ref2va/transformer-core.ncnn.{param,bin}
 ```
 
-Keep the supplied notices and check the files against the distributor's SHA-256 manifest. To complete the model, copy the following shared resources from the [matching base export](https://huggingface.co/nihui-szyl/h3-ncnn/tree/61c41b418728c618d89d8626f706f0144a2c3c4c/h3), preserving their paths.
+Check the files listed in `SHA256SUMS`. Copy the following resources from the [matching base export](https://huggingface.co/nihui-szyl/h3-ncnn/tree/61c41b418728c618d89d8626f706f0144a2c3c4c/h3) into `model/h3-int4`, preserving their paths.
 
-- `processor/`, `vision/`, `vae/` and `audio_vae/`
-- `text_encoder/embedding.bin`
-- `transformer/fl2va/fixed-build/` and `transformer/ref2va/fixed-build/`
+| Workflow | Shared files from the base model |
+| --- | --- |
+| Text to video | `processor/`, `text_encoder/embedding.bin`, `vae/decoder.ncnn.*`, `audio_vae/decoder.ncnn.*`, `transformer/fl2va/fixed-build/modulations.ncnn.*` |
+| All workflows | `processor/`, `text_encoder/embedding.bin`, `vision/`, `vae/`, `audio_vae/`, `transformer/fl2va/fixed-build/` and `transformer/ref2va/fixed-build/` |
+
+For text to video, only the quantized text encoder and `fl2va` pairs are needed. You can skip `ref2va`. Keep `fixed-build/` even when using a [precomputed modulation cache](#modulation-cache).
 
 The three packed weight files total 33.81 GiB, down from 120.18 GiB. The shared resources require about 61.75 GiB for all workflows. A full BF16 download into this directory would overwrite the INT4 pairs.
 
@@ -93,7 +101,7 @@ The three packed weight files total 33.81 GiB, down from 120.18 GiB. The shared 
 
 ### W4A8
 
-The following command uses the [benchmark settings](README.md#text-to-video-benchmark). Set `$env:NCNN_CUDA_GEMM_W4A8 = '0'` to select W4A16, the default for INT4 weights.
+The following command uses the [benchmark settings](README.md#text-to-video-benchmark). Set `$env:NCNN_CUDA_GEMM_W4A8 = '0'` to select W4A16, the default for INT4 weights. Omit `--dit-precision fp16` for both INT4 modes.
 
 ```powershell
 $env:NCNN_CUDA_GEMM_W4A8 = '1'
@@ -183,6 +191,19 @@ Quantization can erase small adapter updates. Check the image and motion against
 
 For the 832×480, 124-frame example above, the two-step fused core used 10,772 MiB of weights and the planner estimated 13,130 MiB for the DiT stage. Runtime LoRA factors add 405 MiB of weights. To check your own budget, append `--estimate-memory --dit-residency required --vram-budget 13312` to the generation command. Remove `--estimate-memory` to run. Check for `DiT streamed Gemm loads: 0` after each step.
 
+### FP16 DiT with a floating-point model
+
+The two-step export below needs about 37.4 GiB of additional disk space. Run the export once per adapter combination. The file keeps the original BF16 format. With `--dit-precision fp16`, CUDA uses FP16 projection weights and activations inside DiT, including streamed layers. The latent input and output projections stay FP32. The text encoder stays BF16 and the VAE stays FP32. A 16 GiB card streams part of this core every step.
+
+H3 residuals can exceed the FP16 limit of 65,504. The FP16 path scales the text and joint residuals by 1/512 and scales the corresponding RMSNorm epsilon by the square of that factor. This preserves the normalization formula while keeping intermediate values in range. This mode disables INT8 attention. The default BF16 and quantized paths keep their original dispatch settings.
+
+```powershell
+.\run.ps1 -m model/h3 --accelerate 2 --export-lora model/fused-pi2-float
+.\run.ps1 -m model/h3 --accelerate 2 --fused-lora model/fused-pi2-float --dit-precision fp16 `
+    --ram-budget 14336 --vram-budget 12288 -s '832,480' -f 124 -r 42 `
+    -p 'A red ceramic teapot slowly rotates on a pale oak table in daylight.' -o teapot-fp16.webm
+```
+
 ## Batch and service
 
 Write one array of CLI strings per line to a UTF-8 file. Each job needs a distinct `-o` path. This example creates two independent videos.
@@ -196,7 +217,7 @@ $env:NCNN_CUDA_GEMM_W4A8 = '1'
 .\run.ps1 --batch shots.jsonl -m model/h3-int4 --accelerate 2 -s '832,480' -f 124
 ```
 
-The batch encodes all inputs, denoises all clips with a single DiT load and then decodes each output. It holds intermediate results in host RAM. Split large batches if the memory check fails. Jobs share the same device, model, budgets, residency mode, adapters, step settings and transformer family. T2VA and FL2VA can share a batch. Run Ref2VA separately. A failure stops the batch and does not roll back files already written.
+The batch encodes all inputs, denoises all clips with a single DiT load and then decodes each output. It holds intermediate results in host RAM. Split large batches if the memory check fails. Jobs share the same device, model, budgets, DiT precision, residency mode, adapters, step settings and transformer family. T2VA and FL2VA can share a batch. Run Ref2VA separately. A failure stops the batch and does not roll back files already written.
 
 Start a persistent worker from a shell with the CUDA DLLs on PATH.
 
@@ -218,10 +239,14 @@ The worker handles one request at a time. It reuses the configured LoRA and the 
 
 ## Modulation cache
 
-The program looks for a matching BF16 bank before sampling. On a cache miss it computes the modulations and saves a bank under `%TEMP%\ncnn_cuda_h3\banks`. The first run can take longer. To prepare a portable bank in a writable model directory, run the following command.
+For standard W4A8 text-to-video sampling (`-t t2va -l 50`, no references), place the matching optional cache at `model/h3-int4/transformer/fl2va/fixed-modulations-bf16-steps50-none.bin`. BF16 describes the stored modulation values. The runtime checks the DiT core and `fixed-build` files, so a cache from the BF16 model cannot replace the INT4 model's cache.
+
+Look for `using portable BF16 modulation bank` in the log. A hit skips modulation preparation and still runs all 49 DiT forwards. You can change the prompt, seed and resolution. The 2, 4 and 6-step presets use different schedules.
+
+If the portable cache is missing or incompatible, the program checks `%TEMP%\ncnn_cuda_h3\banks` and builds a local cache on a miss. To create a portable cache in a writable model directory without generating a video, run the following command.
 
 ```powershell
-.\run.ps1 -m model/h3 -t t2va -l 50 --bake-modulations none
+.\run.ps1 -m model/h3-int4 -t t2va -l 50 --bake-modulations none
 ```
 
 ## Memory planning
@@ -271,6 +296,7 @@ Run `.\run.ps1 -h` to see the available options.
 | `--bake-modulations TYPE` | Prepare a bank for `none`, `video`, `audio` or `both` and exit |
 | `--export-lora DIR`, `--fused-lora DIR` | Export or use a fused DiT core |
 | `--lora-base DIR` | Original BF16 model for INT4 export, defaults to sibling `h3` |
+| `--dit-precision TYPE` | `bf16` (default) or `fp16` for floating-point DiT weights |
 | `--dit-residency MODE` | `auto`, `required` or `stream` |
 | `--batch FILE`, `--serve` | Run a JSONL batch or a persistent stdin worker |
 | `--ram-budget MiB`, `--vram-budget MiB` | Host and device memory budgets, default 0 for automatic planning |
@@ -288,7 +314,12 @@ Run `.\run.ps1 -h` to see the available options.
 
 ### 模型文件
 
-从 [Hugging Face](https://huggingface.co/nihui-szyl/h3-ncnn/tree/main/h3) 或 [魔搭 ModelScope](https://www.modelscope.cn/models/nihuisyzl/h3-ncnn) 下载已转换为 ncnn 格式的模型，并保留随附的许可证和声明文件。下方示例使用 Hugging Face 命令行工具。已有模型时，使用 `-m` 指定模型目录即可。
+| 模型下载 | 本地目录 | 安装内容 |
+| --- | --- | --- |
+| [魔搭社区 W4A8 量化模型 · GIBEREZ/MiniMax-H3-ncnn-W4A8](https://www.modelscope.cn/models/GIBEREZ/MiniMax-H3-ncnn-W4A8) | `model/h3-int4` | 量化权重及[基础模型的共用文件](#int4-权重) |
+| BF16 基础模型 · [魔搭社区](https://www.modelscope.cn/models/nihuisyzl/h3-ncnn) 或 [Hugging Face](https://huggingface.co/nihui-szyl/h3-ncnn/tree/main/h3) | `model/h3` | 按下文的生成模式选择所需组件 |
+
+保留随附的许可证和声明文件。将 `-m` 指向包含 `processor/`、`text_encoder/` 和 `transformer/` 的目录。下方示例使用 Hugging Face 命令行工具下载基础模型。
 
 #### BF16 文生视频所需文件
 
@@ -345,7 +376,7 @@ W4A16 和 W4A8 共用同一套 ncnn Gemm 权重。本项目测试的模型使用
 | T2VA 和 FL2VA | 313 | 11,294,911,524 |
 | Ref2VA | 313 | 11,294,911,524 |
 
-如果已有完整的 INT4 模型，直接用 `-m` 指向模型根目录。若手头只有量化后的三组 `.param` 和 `.bin` 文件，请新建 `model/h3-int4`，按下面的相对路径放入每组文件，保留原来的 BF16 目录。下方的 `{param,bin}` 表示同名的两个文件。
+新建独立的 `model/h3-int4` 目录，按以下相对路径放入从魔搭社区下载的量化文件，保留随附的 `.MODIFIED.txt` 声明。每组权重包含同名的 `.param` 和 `.bin` 两个文件。
 
 ```text
 model/h3-int4/
@@ -354,11 +385,14 @@ model/h3-int4/
     transformer/ref2va/transformer-core.ncnn.{param,bin}
 ```
 
-请保留随附的声明文件，并根据发布方提供的 SHA-256 清单校验文件。然后从[配套的基础模型](https://huggingface.co/nihui-szyl/h3-ncnn/tree/61c41b418728c618d89d8626f706f0144a2c3c4c/h3)中复制以下共用资源，保持相对路径不变。
+按 `SHA256SUMS` 校验清单中列出的文件。再从[配套的基础模型](https://huggingface.co/nihui-szyl/h3-ncnn/tree/61c41b418728c618d89d8626f706f0144a2c3c4c/h3)中复制以下共用资源到 `model/h3-int4`，保持相对路径不变。
 
-- `processor/`、`vision/`、`vae/` 和 `audio_vae/`
-- `text_encoder/embedding.bin`
-- `transformer/fl2va/fixed-build/` 和 `transformer/ref2va/fixed-build/`
+| 生成模式 | 需要从基础模型复制的共用文件 |
+| --- | --- |
+| 仅文生视频 | `processor/`、`text_encoder/embedding.bin`、`vae/decoder.ncnn.*`、`audio_vae/decoder.ncnn.*`、`transformer/fl2va/fixed-build/modulations.ncnn.*` |
+| 全部模式 | `processor/`、`text_encoder/embedding.bin`、`vision/`、`vae/`、`audio_vae/`、`transformer/fl2va/fixed-build/` 和 `transformer/ref2va/fixed-build/` |
+
+只做文生视频时，量化权重只需下载文本编码器和 `fl2va` 两组，可跳过 `ref2va`。即使已有[调制缓存](#调制缓存)，仍需保留 `fixed-build/`。
 
 量化后，三个权重文件的总大小从 120.18 GiB 降至 33.81 GiB。支持全部生成模式还需要约 61.75 GiB 的共用资源。**请勿将完整的 BF16 模型下载到 INT4 目录**，否则会覆盖量化后的文件。
 
@@ -373,7 +407,7 @@ model/h3-int4/
 
 #### W4A8 文生视频
 
-以下命令使用 [README 中的性能测试参数](README.md#文生视频性能)。要切换回 INT4 权重默认使用的 W4A16，请在启动程序前设置 `$env:NCNN_CUDA_GEMM_W4A8 = '0'`。
+以下命令使用 [README 中的性能测试参数](README.md#文生视频性能)。要切换回 INT4 权重默认使用的 W4A16，请在启动程序前设置 `$env:NCNN_CUDA_GEMM_W4A8 = '0'`。这两种 INT4 模式都不要加 `--dit-precision fp16`。
 
 ```powershell
 $env:NCNN_CUDA_GEMM_W4A8 = '1'
@@ -463,6 +497,19 @@ $env:NCNN_CUDA_GEMM_W4A8 = '1'
 
 以上述 832×480、124 帧为例，两步融合版 DiT 权重占 10,772 MiB，规划器估计去噪阶段需要 13,130 MiB 显存。运行时 LoRA 还要额外存放 405 MiB 权重。在生成命令末尾加上 `--estimate-memory --dit-residency required --vram-budget 13312` 即可先检查预算。去掉 `--estimate-memory` 后执行推理，检查每一步是否都显示 `DiT streamed Gemm loads: 0`。
 
+#### 浮点模型的 FP16 DiT 推理
+
+以下两步融合需要额外约 37.4 GiB 磁盘空间，每组适配器只需导出一次。磁盘上的融合权重保留原始 BF16 格式。指定 `--dit-precision fp16` 后，DiT 内部的投影权重和激活使用 FP16，常驻层和流式加载层都生效。视频和音频潜变量的输入、输出投影保持 FP32。文本编码器保持 BF16，VAE 保持 FP32。16 GiB 显卡每步都需要从磁盘加载部分权重。
+
+H3 的残差值可能超过 FP16 上限 65,504。FP16 路径将文本和多模态残差缩小至原来的 1/512，并将对应 RMSNorm 的 epsilon 同步乘以该比例的平方，保持归一化公式等价。此模式关闭 INT8 注意力。默认 BF16 和量化模式继续使用原有的算法分派。
+
+```powershell
+.\run.ps1 -m model/h3 --accelerate 2 --export-lora model/fused-pi2-float
+.\run.ps1 -m model/h3 --accelerate 2 --fused-lora model/fused-pi2-float --dit-precision fp16 `
+    --ram-budget 14336 --vram-budget 12288 -s '832,480' -f 124 -r 42 `
+    -p 'A red ceramic teapot slowly rotates on a pale oak table in daylight.' -o teapot-fp16.webm
+```
+
 ### 批量推理与常驻服务
 
 每行写一组命令行字符串参数，保存为 UTF-8 JSONL 文件。每个任务都要单独指定 `-o`，路径不能重复。下面的命令生成两个独立视频。
@@ -476,7 +523,7 @@ $env:NCNN_CUDA_GEMM_W4A8 = '1'
 .\run.ps1 --batch shots.jsonl -m model/h3-int4 --accelerate 2 -s '832,480' -f 124
 ```
 
-程序会先编码整批输入，再加载一次 DiT，逐镜头去噪，最后统一解码并分别写出文件。中间结果保存在系统内存中，超过内存预算时请拆成较小的批次。批内的设备、模型、内存和显存预算、常驻策略、适配器、步数设置及 DiT 类型必须一致。文生视频与关键帧生视频可以混合，Ref2VA 需单独成批。出错时该批停止，已写出的文件会保留。
+程序会先编码整批输入，再加载一次 DiT，逐镜头去噪，最后统一解码并分别写出文件。中间结果保存在系统内存中，超过内存预算时请拆成较小的批次。批内的设备、模型、内存和显存预算、DiT 精度、常驻策略、适配器、步数设置及 DiT 类型必须一致。文生视频与关键帧生视频可以混合，Ref2VA 需单独成批。出错时该批停止，已写出的文件会保留。
 
 也可以启动本地常驻进程。
 
@@ -498,10 +545,14 @@ $env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
 
 ### 调制缓存
 
-采样前，程序会查找匹配的 BF16 调制参数。如果找不到，就会重新计算并将结果保存在 `%TEMP%\ncnn_cuda_h3\banks` 下，因此首次运行可能耗时较长。若模型目录可写，可以用下面的命令预先生成一份可随模型一起复制的缓存。
+使用 W4A8 标准文生视频时间表（`-t t2va -l 50`，无参考素材）时，可将配套缓存放在 `model/h3-int4/transformer/fl2va/fixed-modulations-bf16-steps50-none.bin`。文件名中的 BF16 指调制参数的存储精度。程序会核对 DiT 权重和 `fixed-build` 文件，因此不能直接用 BF16 模型的同名缓存替换 INT4 模型的缓存。
+
+日志出现 `using portable BF16 modulation bank` 表示已命中模型目录中的缓存。此时会跳过调制参数的预计算，仍会执行全部 49 次 DiT 前向计算。更换提示词、种子或分辨率后可以继续复用。2、4、6 步加速预设使用不同的时间表，无法复用这份缓存。
+
+如果模型目录中的缓存缺失或不匹配，程序会查找 `%TEMP%\ncnn_cuda_h3\banks`，仍未命中时自动生成本机缓存。若模型目录可写，可用以下命令单独生成可随模型复制的缓存，无需生成视频。
 
 ```powershell
-.\run.ps1 -m model/h3 -t t2va -l 50 --bake-modulations none
+.\run.ps1 -m model/h3-int4 -t t2va -l 50 --bake-modulations none
 ```
 
 ### 显存与内存规划
@@ -551,6 +602,7 @@ $env:NCNN_CUDA_GEMM_W4A8 = '1'
 | `--bake-modulations TYPE` | 生成指定类型的调制缓存后退出，可选 `none`、`video`、`audio` 或 `both` |
 | `--export-lora DIR`、`--fused-lora DIR` | 导出或使用离线融合的 DiT 权重 |
 | `--lora-base DIR` | 导出 INT4 权重所需的原始 BF16 模型，默认查找同级的 `h3` |
+| `--dit-precision TYPE` | 浮点 DiT 可选 `bf16`（默认）或 `fp16` |
 | `--dit-residency MODE` | 常驻策略，可选 `auto`、`required` 或 `stream` |
 | `--batch FILE`、`--serve` | 执行 JSONL 批次或启动标准输入常驻服务 |
 | `--ram-budget MiB`、`--vram-budget MiB` | 分别设置系统内存和显存预算，默认值 0 表示自动规划 |
